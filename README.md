@@ -1,122 +1,102 @@
-# GhostDrop — AirDrop for Everyone
+<div align="center">
 
-Cross-platform, zero-cost, peer-to-peer encrypted file transfer Progressive Web App (PWA) inspired by Apple AirDrop. Open GhostDrop on two devices connected to the same Wi-Fi — no accounts, no QR codes, no cloud uploads.
+<img src="./public/icons/icon.svg" alt="GhostDrop logo" width="80" height="80" />
 
-- **Live Production App:** https://ghostdrop-fawn.vercel.app
-- **Repository:** https://github.com/rimmuu/ghostdrop
+# GhostDrop
 
----
+Peer-to-peer encrypted file transfers across devices on your Wi-Fi.
+No accounts, no pairing codes, no cloud uploads.
 
-## Key Features
+[![CI](https://github.com/rimmuu/ghostdrop/actions/workflows/ci.yml/badge.svg)](https://github.com/rimmuu/ghostdrop/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-1.3.0-0066E6?style=flat)](https://github.com/rimmuu/ghostdrop/releases)
+[![License](https://img.shields.io/badge/license-MIT-1F242D?style=flat)](./LICENSE)
 
-- **Automatic Same-Wi-Fi Discovery** — Privacy-preserving HMAC network buckets paired with active **host-only WebRTC mDNS LAN verification** (`iceServers: []`, verifying direct local host-to-host connectivity so CGNAT strangers cannot impersonate local devices).
-- **Direct Encrypted WebRTC DataChannels** — End-to-end DTLS-encrypted transfers with a 4-digit **DTLS Safety Code** derived from both peers' certificate fingerprints.
-- **Explicit Consent & Control** — Every transfer requires receiver **Accept / Decline** before a single file byte is read or transmitted. Cancel mid-transfer from either device.
-- **Benchmark-Driven Adaptive Transport (v1.3 Engine + v1.2 Fallback)** — Single ordered bulk DataChannel alongside a dedicated control channel (eliminating out-of-order OPFS flushes and redundant hash passes), prioritizing `16 KB` chunks and `256 KB` buffering for Safari-to-Safari transfers, adapting other platforms strictly from live measured receiver throughput with automatic rollback, plus a 1-tap `v1.2 Fallback` profile and built-in **Advanced Diagnostics & Benchmark Suite**.
-- **Direction-Aware Telemetry & Diagnostics** — Real-time, average, and peak speeds plus live sender & receiver diagnostics (active transport profile, peer measured receive rate, ICE path, UDP/TCP & RTT, channel count & ordering, send/recv chunk size, buffer & waits, receiver OPFS flushes, worker queue depth, and out-of-order count).
-- **Zero-Cost (Rp0) Architecture** — Hosted on Vercel Hobby + Cloudflare Workers Free (SQLite Durable Objects + WebSocket Hibernation API) + free public STUN only. Zero paid TURN relays and zero cloud file storage.
-- **Cross-Platform PWA** — Mobile-first OLED interface supporting iPhone Safari, Android Chrome, macOS Safari/Chrome, and Windows browsers, with Screen Wake Lock during active transfers and editable device names.
+**[Open GhostDrop](https://ghostdrop-fawn.vercel.app)** · [Architecture](./docs/architecture.md) · [Self-Hosting](./docs/self-hosting.md) · [Design System](./docs/design.md)
+
+</div>
 
 ---
 
-## Architecture Overview
+## Interface
 
-```text
-┌────────────────────────┐              ┌────────────────────────┐
-│   Device A (Browser)   │              │   Device B (Browser)   │
-│  Next.js PWA (Vercel)  │              │  Next.js PWA (Vercel)  │
-└───────────┬────────────┘              └────────────┬───────────┘
-            │ 1. WSS signaling only (<=32 KB JSON)   │
-            ▼                                        ▼
-      ┌────────────────────────────────────────────────────┐
-      │   Cloudflare Worker + SQLite Durable Object        │
-      │   • HMAC-SHA256 network bucket (no raw IPs stored) │
-      │   • WebSocket Hibernation API (0 GB-s idle cost)   │
-      │   • Binary frames rejected (no file relay)         │
-      │   • Server-assigned peerId (no impersonation)      │
-      └────────────────────────────────────────────────────┘
-            │                                        │
-            │ 2. Host-only mDNS LAN probe (Verified) │
-            │ 3. Direct DTLS WebRTC DataChannel      │
-            └═══════════ Direct P2P Files ═══════════┘
-                   (64 KB chunks · SHA-256 verified)
-```
+<div align="center">
+  <img src="./docs/assets/desktop-radar.png" alt="GhostDrop desktop radar showing a verified nearby device" width="100%" />
+</div>
 
-For full technical analysis and design tokens, see:
-- [docs/FEASIBILITY.md](./docs/FEASIBILITY.md) — Free-tier limits, browser LAN discovery constraints, Safari memory/HTTPS mitigations, and security architecture.
-- [docs/DESIGN_SYSTEM.md](./docs/DESIGN_SYSTEM.md) — Color tokens, WCAG contrast ratios, typography, spatial radar layout, and accessibility checklist.
+<br />
 
----
+<table>
+  <tr>
+    <td width="67%" valign="top">
+      <img src="./docs/assets/connection-security.png" alt="GhostDrop Connection and Security modal" width="100%" />
+    </td>
+    <td width="33%" valign="top">
+      <img src="./docs/assets/mobile-radar.png" alt="GhostDrop mobile layout on iPhone viewport" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Connection &amp; Security controls</sub></td>
+    <td align="center"><sub>Mobile layout (390×844)</sub></td>
+  </tr>
+</table>
 
-## Local Development
+## Features
 
-### Prerequisites
-- Node.js 22+ (`npm`)
+- **Automatic local Wi-Fi discovery** — Devices on the same network find each other automatically and verify direct local reachability before trusting peers.
+- **Direct encrypted transfers** — Files travel straight between browsers over DTLS-encrypted WebRTC DataChannels with a 4-digit certificate Safety Code. File contents never touch a server.
+- **Explicit receiver consent** — Every incoming transfer prompts for Accept or Decline before any file data is read or sent. Either device can cancel at any time.
+- **Integrity verification and streaming storage** — Every file is checked end-to-end with Web Worker SHA-256 hashing and streamed directly to browser disk storage (OPFS) where supported to keep memory usage low.
+- **Adaptive and Compatibility modes** — Uses a single ordered DataChannel with live receiver-throughput adaptation by default (`Adaptive`), alongside a legacy `Compatibility` fallback and a built-in peer benchmark suite under **Advanced Diagnostics**.
+- **Installable PWA** — Mobile-first OLED interface with editable device names, multi-file transfers, live speed/ETA tracking, and Screen Wake Lock during transfers.
 
-### 1. Start the Cloudflare Worker Signaling Server (Port 8787)
+## How to Use
+
+1. Open [ghostdrop-fawn.vercel.app](https://ghostdrop-fawn.vercel.app) on two or more devices connected to the same Wi-Fi network.
+2. Tap a nearby device (or drag and drop files onto it) and select one or more files.
+3. Confirm **Accept** on the receiving device. Files download automatically once integrity verification passes.
+
+## Platform Compatibility
+
+| Platform | Browser | Notes |
+|---|---|---|
+| iOS / iPadOS | Safari | Allow the one-time iOS Local Network prompt; keep GhostDrop open in the foreground while transferring. |
+| Android | Chrome | Full WebRTC, OPFS streaming, and PWA install support. |
+| macOS | Safari, Chrome | Full direct LAN transfer support; Safari supports OPFS streaming on modern versions. |
+| Windows / Linux | Chrome, Edge, Firefox | Full direct LAN transfer, drag-and-drop, and multi-file support. |
+
+## Quick Start
+
+Requires Node.js 22+.
+
 ```bash
+# 1. Start the local WebSocket signaling worker (port 8787)
 cd worker
 npm install
 npm run dev
-```
-The signaling server listens on `ws://0.0.0.0:8787/ws` (health check at `http://localhost:8787/health`).
 
-### 2. Start the Next.js Frontend with HMR (Port 3000)
-```bash
+# 2. In a second terminal, start the Next.js frontend (port 3000)
 npm install
 npm run dev
 ```
-Open `http://localhost:3000` on your computer or `http://<YOUR_LOCAL_WIFI_IP>:3000` from your phone on the same Wi-Fi.
 
-### Environment Variables
-- `NEXT_PUBLIC_SIGNALING_URL` (Frontend — optional locally; defaults to `ws(s)://<current-hostname>:8787/ws`. Set to `wss://<your-worker>.workers.dev/ws` in production on Vercel.)
-- `ROOM_HMAC_SECRET` (Cloudflare Worker secret — set via `npx wrangler secret put ROOM_HMAC_SECRET` before production deploy.)
-- `ALLOWED_ORIGINS` (Cloudflare Worker `wrangler.toml` `[vars]` — comma-separated list of production frontend origins.)
+Open `http://localhost:3000` in two browser tabs to test locally.
 
----
+For environment variables, Cloudflare Workers Free + Vercel Hobby deployment, and test commands (`16` frontend tests + `7` worker tests), see [docs/self-hosting.md](./docs/self-hosting.md).
 
-## Testing & Verification
+## Documentation
 
-```bash
-# Frontend typecheck, unit/security tests, and production build
-npm run typecheck
-npm test
-npm run build
+- [Architecture & Security Model](./docs/architecture.md) — Signaling design, host-only mDNS LAN verification, v1.3 Adaptive transport engine, benchmark suite, and known browser limitations.
+- [Self-Hosting & Local Development](./docs/self-hosting.md) — Environment variables, zero-cost deployment steps, and verification commands.
+- [Design System](./docs/design.md) — OLED color tokens, typography, motion rules, and mobile accessibility guidelines.
 
-# Signaling Worker typecheck and protocol security tests
-cd worker
-npm run typecheck
-npm test
-```
+## Known Limitations
 
-### Verified Test Summary
-- **Unit & Security Suites (`vitest`):** 12/12 passing (5 frontend SHA-256/safety-code/sanitization/Safari-limit tests + 7 Cloudflare Worker protocol schema, 32 KB cap, SDP validation, and IPv4/IPv6 `/64` bucket tests).
-- **Production Edge Origin Isolation:** Verified `Origin: https://evil.example` rejected with `HTTP 403 Origin not allowed`, `Origin: https://ghostdrop-fawn.vercel.app` accepted for WebSocket upgrade, and `/health` returning `HTTP 200` (`storage: "none"`, `relay: "none"`).
-- **Simulated Two-Tab Browser Verification (Local & Live Production HTTPS):**
-  - Automatic discovery under default **Strict same-Wi-Fi filter (ON)** with green `Verified on the same Wi-Fi` shield badges.
-  - Decline flow (`111 B` text) and mid-flight Cancel flow (`12.0 MB` binary).
-  - Multi-file Accept transfers (`111 B + 4.00 MB` local; `77 B + 2.00 MB` live HTTPS production over Cloudflare Edge with zero local servers running), OPFS disk streaming, 4-digit DTLS Safety Codes, and bit-for-bit host `shasum -a 256` match on all downloaded files.
-  - Responsive `390×844` iPhone viewport check with zero horizontal overflow.
-- **Physical Device Verification (iPhone Safari ↔ MacBook):** Ready to run directly on https://ghostdrop-fawn.vercel.app (not yet executed by automated tests).
+- **Local Network Privacy (iOS / macOS):** Denying Apple's local network permission prompt prevents direct local Wi-Fi verification.
+- **AP Isolation and VPNs:** Public Wi-Fi networks with client isolation or active VPN tunnels block direct peer-to-peer WebRTC connections. GhostDrop intentionally does not relay files through paid TURN servers and displays a connection error instead.
+- **Background Tabs:** Mobile browsers pause backgrounded tabs; keep GhostDrop visible until a transfer completes.
 
----
+## License
 
-## Known Browser Limitations
+MIT License — see [LICENSE](./LICENSE).
 
-1. **Apple Local Network Privacy (iOS Safari / macOS Sequoia)**: Resolving `.local` WebRTC mDNS candidates on iOS/macOS may trigger a one-time OS prompt (*"Allow finding devices on your local network"*). Denying it prevents direct LAN verification.
-2. **Router AP Isolation / VPNs**: Public Wi-Fi networks with client isolation or active VPN tunnels block direct peer-to-peer WebRTC routes. Because GhostDrop intentionally avoids paid TURN relays, it displays an explicit error rather than silently relaying files through a third-party server.
-3. **Local HTTP Preview vs. Production HTTPS**: Service Worker PWA install and browser-native `crypto.subtle` require HTTPS (`localhost` is exempt). Production deployments on Vercel automatically serve HTTPS; during local Wi-Fi HTTP previews, GhostDrop uses its built-in streaming pure-TypeScript SHA-256 implementation so file integrity verification still works identically.
-4. **Safari Large-File Memory Fallback**: On older browsers lacking OPFS `createWritable()`, GhostDrop enforces a conservative 250 MB in-memory safety threshold on Safari to prevent tab crashes.
-
----
-
-## Deployment (Zero-Cost Production)
-
-1. **Cloudflare Workers Signaling Backend (`worker/`)**:
-   - Uses SQLite-backed Durable Objects (`new_sqlite_classes = ["DiscoveryRoom"]`), eligible for the **Cloudflare Workers Free Plan**.
-   - Set secret: `npx wrangler secret put ROOM_HMAC_SECRET`
-   - Deploy: `npx wrangler deploy`
-2. **Vercel Frontend (root)**:
-   - Import the GitHub repository into Vercel Hobby (Free).
-   - Set environment variable `NEXT_PUBLIC_SIGNALING_URL=wss://<your-worker-subdomain>.workers.dev/ws`.
-   - Update `ALLOWED_ORIGINS` in `worker/wrangler.toml` with your production Vercel URL and redeploy the Worker.
+Designed & engineered by [rimmuu](https://github.com/rimmuu).
