@@ -1,0 +1,140 @@
+@import "tailwindcss";
+
+:root {
+  --bg-oled: #000000;
+  --surface-sheet: #0e1117;
+  --surface-control: #161b24;
+  --surface-control-hover: #1e2532;
+  --border-hairline: #1f242d;
+  --border-strong: #2c3442;
+  --ink-primary: #f5f7fa;
+  --ink-secondary: #8e97a4;
+  --ink-muted: #656e7b;
+  --accent-electric: #2e95ff;
+  --accent-fill: #0066e6;
+  --accent-fill-hover: #0074ff;
+  --status-verified: #30d158;
+  --status-caution: #ff9f0a;
+  --status-danger: #ff453a;
+}
+
+@theme inline {
+  --color-oled: var(--bg-oled);
+  --color-sheet: var(--surface-sheet);
+  --color-control: var(--surface-control);
+  --color-hairline: var(--border-hairline);
+  --color-ink: var(--ink-primary);
+  --color-ink-muted: var(--ink-secondary);
+  --color-electric: var(--accent-electric);
+  --color-electric-fill: var(--accent-fill);
+  --color-verified: var(--status-verified);
+  --color-caution: var(--status-caution);
+  --color-danger: var(--status-danger);
+  --font-sans: var(--font-jakarta), -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+}
+
+html,
+body {
+  background-color: var(--bg-oled);
+  color: var(--ink-primary);
+  min-height: 100%;
+  overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature Spatial Radar Pulse — hardware-accelerated transform + opacity only */
+@keyframes radar-pulse {
+  0% {
+    transform: translate(-50%, 50%) scale(0.14);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.34;
+  }
+  70% {
+    opacity: 0.1;
+  }
+  100% {
+    transform: translate(-50%, 50%) scale(1);
+    opacity: 0;
+  }
+}
+
+@keyframes orb-enter {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.86);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes sheet-slide-up {
+  0% {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-radar-ring-1 {
+  animation: radar-pulse 4.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-radar-ring-2 {
+  animation: radar-pulse 4.5s cubic-bezier(0.22, 1, 0.36, 1) 1.5s infinite;
+}
+
+.animate-radar-ring-3 {
+  animation: radar-pulse 4.5s cubic-bezier(0.22, 1, 0.36, 1) 3s infinite;
+}
+
+.animate-orb-enter {
+  animation: orb-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-sheet-enter {
+  animation: sheet-slide-up 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Accessibility: honor reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .animate-radar-ring-1,
+  .animate-radar-ring-2,
+  .animate-radar-ring-3,
+  .animate-orb-enter,
+  .animate-sheet-enter {
+    animation: none !important;
+  }
+}
+
+/* Safe-area padding utilities for iOS standalone PWA */
+.safe-top {
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+}
+
+/* Clean focus rings across all interactive controls */
+:focus-visible {
+  outline: 2px solid var(--accent-electric);
+  outline-offset: 2px;
+}
