@@ -1,0 +1,17 @@
+name = "ghostdrop-signaling"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+workers_dev = true
+
+[durable_objects]
+bindings = [
+  { name = "DISCOVERY_ROOM", class_name = "DiscoveryRoom" }
+]
+
+# SQLite-backed Durable Objects are eligible for the Cloudflare Workers Free Plan (Rp0)
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DiscoveryRoom"]
+
+[vars]
+ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
