@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+worker/node_modules/
+
+# Project-local toolchain (never commit)
+.tools/
+
+# Next.js
+.next/
+out/
+next-env.d.ts
+
+# Cloudflare Wrangler
+worker/.wrangler/
+.wrangler/
+.dev.vars
+worker/.dev.vars
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# OS / Misc
+.DS_Store
+*.log
+coverage/
