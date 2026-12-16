@@ -6,6 +6,12 @@ import {
   persistDeviceName,
   type LocalDeviceProfile,
 } from "./device";
+import {
+  createIdleBenchmarkState,
+  PeerBenchmarkController,
+  type BenchmarkRunState,
+  type IncomingBenchmarkOffer,
+} from "./benchmark";
 import { resolveSignalingUrl, SignalingClient } from "./signaling";
 import { GhostDropWebRtcManager } from "./webrtc";
 import type { ServerSignalMessage, WirePeer } from "./protocol";
@@ -39,6 +45,11 @@ export function useGhostDrop() {
   const [strictLanOnly, setStrictLanOnly] = useState(true);
   const [incomingOffer, setIncomingOffer] = useState<IncomingTransferOffer | null>(null);
   const [activeTransfer, setActiveTransfer] = useState<ActiveTransfer | null>(null);
+  const [incomingBenchmarkOffer, setIncomingBenchmarkOffer] =
+    useState<IncomingBenchmarkOffer | null>(null);
+  const [benchmarkState, setBenchmarkState] = useState<BenchmarkRunState>(() =>
+    createIdleBenchmarkState()
+  );
   const [signalingUrl, setSignalingUrl] = useState("ws://localhost:8787/ws");
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
@@ -48,6 +59,7 @@ export function useGhostDrop() {
   const strictLanRef = useRef<boolean>(strictLanOnly);
   const signalingRef = useRef<SignalingClient | null>(null);
   const rtcRef = useRef<GhostDropWebRtcManager | null>(null);
+  const benchRef = useRef<PeerBenchmarkController | null>(null);
 
   peersRef.current = allPeers;
   profileRef.current = profile;
@@ -117,6 +129,22 @@ export function useGhostDrop() {
     });
     rtcRef.current = rtc;
 
+    const bench = new PeerBenchmarkController({
+      sendSignal: (msg) => signalingRef.current?.send(msg) ?? false,
+      getPeer: (peerId) => peersRef.current.find((p) => p.id === peerId),
+      onIncomingOffer: (offer) => {
+        if (offer && strictLanRef.current && !offer.lanVerified) {
+          bench.declineIncoming(offer.sessionId);
+          return;
+        }
+        setIncomingBenchmarkOffer(offer);
+      },
+      onStateChange: (next) => {
+        setBenchmarkState(next);
+      },
+    });
+    benchRef.current = bench;
+
     const toPeerDevice = (wp: WirePeer): PeerDevice => ({
       id: wp.id,
       name: wp.name,
@@ -167,13 +195,20 @@ export function useGhostDrop() {
           rtc.cancelLanProbe(msg.peerId);
           setAllPeers((prev) => prev.filter((p) => p.id !== msg.peerId));
           setIncomingOffer((prev) => (prev?.fromPeerId === msg.peerId ? null : prev));
+          setIncomingBenchmarkOffer((prev) =>
+            prev?.fromPeerId === msg.peerId ? null : prev
+          );
           break;
         }
         case "signal": {
           if (msg.channel === "lan-probe") {
             void rtc.handleLanProbeSignal(msg.from, msg.sessionId, msg.payload);
           } else if (msg.channel === "transfer") {
-            void rtc.handleTransferSignal(msg.from, msg.sessionId, msg.payload);
+            if (msg.sessionId.startsWith("bench-")) {
+              void bench.handleSignal(msg.from, msg.sessionId, msg.payload);
+            } else {
+              void rtc.handleTransferSignal(msg.from, msg.sessionId, msg.payload);
+            }
           }
           break;
         }
@@ -217,6 +252,7 @@ export function useGhostDrop() {
       window.removeEventListener("offline", onOffline);
       client.disconnect();
       rtc.destroy();
+      bench.destroy();
     };
   }, []);
 
@@ -267,6 +303,26 @@ export function useGhostDrop() {
     rtcRef.current?.dismissTransferSummary();
   }, []);
 
+  const runLocalBenchmark = useCallback(async () => {
+    await benchRef.current?.runLocalOnly();
+  }, []);
+
+  const runPeerBenchmark = useCallback(async (peer: PeerDevice) => {
+    await benchRef.current?.startPeerBenchmark(peer);
+  }, []);
+
+  const acceptBenchmarkOffer = useCallback((sessionId: string) => {
+    benchRef.current?.acceptIncoming(sessionId);
+  }, []);
+
+  const declineBenchmarkOffer = useCallback((sessionId: string) => {
+    benchRef.current?.declineIncoming(sessionId);
+  }, []);
+
+  const cancelBenchmark = useCallback(() => {
+    benchRef.current?.cancel();
+  }, []);
+
   const triggerPwaInstall = useCallback(async () => {
     if (!installPrompt) return;
     await installPrompt.prompt();
@@ -301,6 +357,8 @@ export function useGhostDrop() {
     strictLanOnly,
     incomingOffer,
     activeTransfer,
+    incomingBenchmarkOffer,
+    benchmarkState,
     canInstallPwa: installPrompt !== null,
     renameDevice,
     toggleStrictLan,
@@ -309,6 +367,11 @@ export function useGhostDrop() {
     declineOffer,
     cancelTransfer,
     dismissTransfer,
+    runLocalBenchmark,
+    runPeerBenchmark,
+    acceptBenchmarkOffer,
+    declineBenchmarkOffer,
+    cancelBenchmark,
     triggerPwaInstall,
   };
 }

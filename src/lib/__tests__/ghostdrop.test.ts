@@ -9,6 +9,11 @@ import {
   resolveNegotiatedMaxPayload,
   SpeedTracker,
 } from "../adaptive";
+import {
+  createIdleBenchmarkState,
+  formatBenchmarkReport,
+  WEBRTC_BENCHMARK_MATRIX,
+} from "../benchmark";
 import { deriveSafetyCode, sha256HexSync, StreamingSha256 } from "../sha256";
 import { sanitizeDeviceName } from "../device";
 import {
@@ -180,5 +185,64 @@ describe("v1.2 Dual-plane adaptive transfer engine & speed telemetry", () => {
     expect(Math.round(s2.averageBps / (1024 * 1024))).toBe(7);
     expect(Math.round(s2.realtimeBps / (1024 * 1024))).toBe(10);
     expect(Math.round(s2.peakBps / (1024 * 1024))).toBe(10);
+  });
+});
+
+describe("Diagnostic benchmark suite", () => {
+  it("isolates ordered, single unordered, dual unordered, chunk sizes, buffer sizes, and yields", () => {
+    expect(WEBRTC_BENCHMARK_MATRIX.length).toBe(9);
+    const hasOrdered = WEBRTC_BENCHMARK_MATRIX.some((c) => c.ordered && c.channels === 1);
+    const hasSingleUnordered = WEBRTC_BENCHMARK_MATRIX.some(
+      (c) => !c.ordered && c.channels === 1
+    );
+    const hasDualUnordered = WEBRTC_BENCHMARK_MATRIX.some(
+      (c) => !c.ordered && c.channels === 2
+    );
+    const chunkSizes = new Set(WEBRTC_BENCHMARK_MATRIX.map((c) => c.chunkBytes));
+    const bufferSizes = new Set(WEBRTC_BENCHMARK_MATRIX.map((c) => c.highWatermarkBytes));
+    const hasNoYield = WEBRTC_BENCHMARK_MATRIX.some((c) => !c.yieldPer256Kb);
+
+    expect(hasOrdered).toBe(true);
+    expect(hasSingleUnordered).toBe(true);
+    expect(hasDualUnordered).toBe(true);
+    expect(hasNoYield).toBe(true);
+    expect(chunkSizes.has(16 * 1024)).toBe(true);
+    expect(chunkSizes.has(64 * 1024)).toBe(true);
+    expect(chunkSizes.has(128 * 1024)).toBe(true);
+    expect(chunkSizes.has(256 * 1024)).toBe(true);
+    expect(bufferSizes.has(256 * 1024)).toBe(true);
+    expect(bufferSizes.has(1024 * 1024)).toBe(true);
+    expect(bufferSizes.has(4 * 1024 * 1024)).toBe(true);
+  });
+
+  it("formats a complete copyable diagnostic report", () => {
+    const state = {
+      ...createIdleBenchmarkState(),
+      phase: "completed" as const,
+      role: "sender" as const,
+      peerName: "iPhone 16 Pro Max",
+      connectionMeta: {
+        icePath: "Direct LAN (host ↔ host)",
+        protocol: "UDP",
+        sctpMaxMessageBytes: 262_144,
+        initialRttMs: 14,
+      },
+      localResults: [
+        {
+          id: "sha256-worker",
+          label: "SHA-256 (Web Worker StreamingSha256)",
+          category: "hash" as const,
+          bytes: 16 * 1024 * 1024,
+          durationMs: 160,
+          throughputBps: 100 * 1024 * 1024,
+          opsCount: 8,
+          status: "ok" as const,
+        },
+      ],
+    };
+    const report = formatBenchmarkReport(state, "iPhone XR (iPhone Safari)");
+    expect(report).toContain("GhostDrop Diagnostic Benchmark Report");
+    expect(report).toContain("Direct LAN (host ↔ host)");
+    expect(report).toContain("SHA-256 (Web Worker StreamingSha256)");
   });
 });

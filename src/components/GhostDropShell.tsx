@@ -9,6 +9,8 @@ import { LocalDeviceDock } from "./LocalDeviceDock";
 import { IncomingOfferSheet } from "./IncomingOfferSheet";
 import { TransferSheet } from "./TransferSheet";
 import { SecurityInfoModal } from "./SecurityInfoModal";
+import { BenchmarkModal } from "./BenchmarkModal";
+import { IncomingBenchmarkSheet } from "./IncomingBenchmarkSheet";
 import { DropOverlay } from "./DropOverlay";
 
 export function GhostDropShell() {
@@ -22,6 +24,8 @@ export function GhostDropShell() {
     strictLanOnly,
     incomingOffer,
     activeTransfer,
+    incomingBenchmarkOffer,
+    benchmarkState,
     canInstallPwa,
     renameDevice,
     toggleStrictLan,
@@ -30,10 +34,16 @@ export function GhostDropShell() {
     declineOffer,
     cancelTransfer,
     dismissTransfer,
+    runLocalBenchmark,
+    runPeerBenchmark,
+    acceptBenchmarkOffer,
+    declineBenchmarkOffer,
+    cancelBenchmark,
     triggerPwaInstall,
   } = useGhostDrop();
 
   const [securityOpen, setSecurityOpen] = useState(false);
+  const [benchmarkOpen, setBenchmarkOpen] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
   const targetPeerRef = useRef<PeerDevice | null>(null);
@@ -155,7 +165,34 @@ export function GhostDropShell() {
           isIOS={profile.isIOS}
           isSafari={profile.isSafari}
           signalingEndpoint={signalingUrl}
+          onOpenBenchmark={() => {
+            setSecurityOpen(false);
+            setBenchmarkOpen(true);
+          }}
           onClose={() => setSecurityOpen(false)}
+        />
+      )}
+
+      {incomingBenchmarkOffer && (
+        <IncomingBenchmarkSheet
+          offer={incomingBenchmarkOffer}
+          onAccept={(id) => {
+            acceptBenchmarkOffer(id);
+            setBenchmarkOpen(true);
+          }}
+          onDecline={declineBenchmarkOffer}
+        />
+      )}
+
+      {benchmarkOpen && (
+        <BenchmarkModal
+          state={benchmarkState}
+          peers={peers}
+          localDeviceLabel={`${profile.name} (${profile.os} ${profile.browser})`}
+          onRunLocalOnly={() => void runLocalBenchmark()}
+          onRunPeerBenchmark={(peer) => void runPeerBenchmark(peer)}
+          onCancel={cancelBenchmark}
+          onClose={() => setBenchmarkOpen(false)}
         />
       )}
     </div>

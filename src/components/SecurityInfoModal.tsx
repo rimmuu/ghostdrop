@@ -1,6 +1,6 @@
 "use client";
 
-import { ShieldCheck, Lock, Wifi, X, AlertTriangle, Cpu } from "lucide-react";
+import { ShieldCheck, Lock, Wifi, X, AlertTriangle, Cpu, Gauge, ChevronRight } from "lucide-react";
 import { detectDeviceCapabilities } from "@/lib/adaptive";
 import { formatBytes } from "@/lib/format";
 
@@ -11,6 +11,7 @@ interface SecurityInfoModalProps {
   isIOS: boolean;
   isSafari: boolean;
   signalingEndpoint: string;
+  onOpenBenchmark: () => void;
   onClose: () => void;
 }
 
@@ -21,6 +22,7 @@ export function SecurityInfoModal({
   isIOS,
   isSafari,
   signalingEndpoint,
+  onOpenBenchmark,
   onClose,
 }: SecurityInfoModalProps) {
   const caps = detectDeviceCapabilities(isIOS, isSafari);
@@ -132,6 +134,25 @@ export function SecurityInfoModal({
               />
             </button>
           </div>
+          {/* Advanced Diagnostics & Peer Benchmark Entry */}
+          <button
+            type="button"
+            onClick={onOpenBenchmark}
+            className="flex min-h-[52px] w-full cursor-pointer items-center justify-between gap-3 rounded-[16px] border border-[#1F242D] bg-[#141922] p-3.5 text-left transition-colors duration-150 hover:border-[#2E95FF]/50 hover:bg-[#19202C]"
+          >
+            <div className="flex items-start gap-3">
+              <Gauge className="mt-0.5 h-4 w-4 shrink-0 text-[#2E95FF]" aria-hidden="true" />
+              <div>
+                <p className="font-medium text-[#F5F7FA]">
+                  Advanced diagnostics &amp; benchmark
+                </p>
+                <p className="mt-0.5 text-[12px] text-[#8E97A4]">
+                  Isolate raw WebRTC, channel mode, SHA-256, and OPFS speeds
+                </p>
+              </div>
+            </div>
+            <ChevronRight className="h-4 w-4 shrink-0 text-[#8E97A4]" aria-hidden="true" />
+          </button>
         </div>
 
         <p className="mt-4 truncate text-[11px] text-[#656E7B]">
