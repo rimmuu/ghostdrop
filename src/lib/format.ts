@@ -33,6 +33,16 @@ export function formatEta(seconds: number | null): string {
   return `${hours}h ${remMins}m left`;
 }
 
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "< 0.1s";
+  const sec = ms / 1000;
+  if (sec < 10) return `${sec.toFixed(1)}s`;
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${mins}m ${rem.toString().padStart(2, "0")}s`;
+}
+
 export function classifyFileKind(
   mimeType: string,
   fileName: string

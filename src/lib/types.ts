@@ -43,6 +43,22 @@ export type TransferStatus =
   | "cancelled"
   | "error";
 
+export type StorageEngineMode = "opfs-sync" | "opfs-writable" | "memory";
+
+export interface TransferDiagnostics {
+  icePath: string;
+  localCandidateType: string;
+  remoteCandidateType: string;
+  protocol: string;
+  rttMs: number | null;
+  sctpMaxMessageBytes: number | null;
+  activeChunkBytes: number;
+  highWatermarkBytes: number;
+  backpressurePauses: number;
+  hashEngine: "web-worker" | "main-thread";
+  storageEngine: StorageEngineMode | "stream-slice";
+}
+
 export interface FileProgressEntry {
   id: string;
   name: string;
@@ -64,10 +80,14 @@ export interface ActiveTransfer {
   totalBytes: number;
   transferredBytes: number;
   bytesPerSecond: number;
+  averageBytesPerSecond: number;
+  peakBytesPerSecond: number;
+  elapsedMs: number;
   etaSeconds: number | null;
   safetyCode: string | null;
   lanVerified: boolean;
-  storageMode?: "opfs" | "memory";
+  storageMode?: StorageEngineMode;
+  diagnostics?: TransferDiagnostics;
   errorMessage?: string;
   startedAt: number;
 }

@@ -72,14 +72,14 @@ export function RadarStage({
         aria-hidden="true"
       >
         {/* Static precision range rings anchored on the local device emitter */}
-        <div className="absolute left-1/2 bottom-[132px] h-[260px] w-[260px] -translate-x-1/2 translate-y-1/2 rounded-full border border-[#1B2332]/80 sm:h-[320px] sm:w-[320px]" />
-        <div className="absolute left-1/2 bottom-[132px] h-[480px] w-[480px] -translate-x-1/2 translate-y-1/2 rounded-full border border-[#161E2C]/65 sm:h-[600px] sm:w-[600px]" />
-        <div className="absolute left-1/2 bottom-[132px] h-[720px] w-[720px] -translate-x-1/2 translate-y-1/2 rounded-full border border-[#121925]/48 sm:h-[900px] sm:w-[900px]" />
-        <div className="absolute left-1/2 bottom-[132px] h-[980px] w-[980px] -translate-x-1/2 translate-y-1/2 rounded-full border border-[#0E141E]/35 sm:h-[1220px] sm:w-[1220px]" />
+        <div className="absolute left-1/2 bottom-[168px] h-[260px] w-[260px] -translate-x-1/2 translate-y-1/2 rounded-full border border-[#1B2332]/80 sm:h-[320px] sm:w-[320px]" />
+        <div className="absolute left-1/2 bottom-[168px] h-[480px] w-[480px] -translate-x-1/2 translate-y-1/2 rounded-full border border-[#161E2C]/65 sm:h-[600px] sm:w-[600px]" />
+        <div className="absolute left-1/2 bottom-[168px] h-[720px] w-[720px] -translate-x-1/2 translate-y-1/2 rounded-full border border-[#121925]/48 sm:h-[900px] sm:w-[900px]" />
+        <div className="absolute left-1/2 bottom-[168px] h-[980px] w-[980px] -translate-x-1/2 translate-y-1/2 rounded-full border border-[#0E141E]/35 sm:h-[1220px] sm:w-[1220px]" />
 
         {/* Subtle emitter horizon glow centered on local beacon */}
         <div
-          className="absolute left-1/2 bottom-[132px] h-[300px] w-[300px] -translate-x-1/2 translate-y-1/2 rounded-full"
+          className="absolute left-1/2 bottom-[168px] h-[300px] w-[300px] -translate-x-1/2 translate-y-1/2 rounded-full"
           style={{
             background:
               "radial-gradient(circle, rgba(46,149,255,0.16) 0%, rgba(46,149,255,0.04) 44%, rgba(0,0,0,0) 72%)",
@@ -89,9 +89,9 @@ export function RadarStage({
         {/* Staggered hardware-accelerated sonar pulse rings */}
         {isScanning && (
           <>
-            <div className="animate-radar-ring-1 absolute left-1/2 bottom-[132px] h-[760px] w-[760px] rounded-full border border-[#2E95FF]/45 sm:h-[980px] sm:w-[980px]" />
-            <div className="animate-radar-ring-2 absolute left-1/2 bottom-[132px] h-[760px] w-[760px] rounded-full border border-[#2E95FF]/45 sm:h-[980px] sm:w-[980px]" />
-            <div className="animate-radar-ring-3 absolute left-1/2 bottom-[132px] h-[760px] w-[760px] rounded-full border border-[#2E95FF]/45 sm:h-[980px] sm:w-[980px]" />
+            <div className="animate-radar-ring-1 absolute left-1/2 bottom-[168px] h-[760px] w-[760px] rounded-full border border-[#2E95FF]/45 sm:h-[980px] sm:w-[980px]" />
+            <div className="animate-radar-ring-2 absolute left-1/2 bottom-[168px] h-[760px] w-[760px] rounded-full border border-[#2E95FF]/45 sm:h-[980px] sm:w-[980px]" />
+            <div className="animate-radar-ring-3 absolute left-1/2 bottom-[168px] h-[760px] w-[760px] rounded-full border border-[#2E95FF]/45 sm:h-[980px] sm:w-[980px]" />
           </>
         )}
       </div>

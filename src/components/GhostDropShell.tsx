@@ -152,6 +152,8 @@ export function GhostDropShell() {
           strictLanOnly={strictLanOnly}
           onToggleStrictLan={toggleStrictLan}
           isSecureContext={profile.isSecureContext}
+          isIOS={profile.isIOS}
+          isSafari={profile.isSafari}
           signalingEndpoint={signalingUrl}
           onClose={() => setSecurityOpen(false)}
         />

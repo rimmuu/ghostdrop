@@ -128,6 +128,18 @@ export function LocalDeviceDock({
           ? "Tap a device or drop files anywhere to send"
           : "Encrypted peer-to-peer transfers, zero cloud storage"}
       </p>
+
+      <p className="mt-3 text-[11.5px] tracking-[-0.005em] text-[#757F8E]">
+        Designed &amp; engineered by{" "}
+        <a
+          href="https://github.com/rimmuu"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-block rounded-sm px-0.5 py-1 font-medium text-[#9BA4B2] transition-colors duration-150 hover:text-[#2E95FF] hover:underline hover:underline-offset-4"
+        >
+          rimmuu
+        </a>
+      </p>
     </footer>
   );
 }

@@ -1,16 +1,20 @@
 "use client";
 
+import { useState } from "react";
 import {
+  Activity,
   AlertCircle,
+  ArrowDownLeft,
+  ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   HardDrive,
   ShieldCheck,
   X,
-  ArrowUpRight,
-  ArrowDownLeft,
 } from "lucide-react";
-import type { ActiveTransfer } from "@/lib/types";
-import { formatBytes, formatEta, formatSpeed } from "@/lib/format";
+import type { ActiveTransfer, TransferDiagnostics } from "@/lib/types";
+import { formatBytes, formatDuration, formatEta, formatSpeed } from "@/lib/format";
 
 interface TransferSheetProps {
   transfer: ActiveTransfer;
@@ -18,11 +22,26 @@ interface TransferSheetProps {
   onDismiss: () => void;
 }
 
+function formatStorageEngine(engine: TransferDiagnostics["storageEngine"]): string {
+  switch (engine) {
+    case "opfs-sync":
+      return "OPFS Sync Worker";
+    case "opfs-writable":
+      return "OPFS Stream";
+    case "stream-slice":
+      return "Read-ahead blocks";
+    case "memory":
+      return "Memory buffer";
+  }
+}
+
 export function TransferSheet({
   transfer,
   onCancel,
   onDismiss,
 }: TransferSheetProps) {
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+
   const isFinished =
     transfer.status === "completed" ||
     transfer.status === "declined" ||
@@ -64,11 +83,13 @@ export function TransferSheet({
   const DirectionIcon =
     transfer.direction === "sending" ? ArrowUpRight : ArrowDownLeft;
 
+  const diag = transfer.diagnostics;
+
   return (
     <section
       aria-label="Active file transfer"
       aria-live="polite"
-      className="animate-sheet-enter fixed inset-x-0 bottom-0 z-40 mx-auto w-full px-3 pb-3 sm:bottom-5 sm:max-w-[460px] sm:px-0"
+      className="animate-sheet-enter fixed inset-x-0 bottom-0 z-40 mx-auto w-full px-3 pb-3 sm:bottom-5 sm:max-w-[468px] sm:px-0"
     >
       <div className="safe-bottom rounded-[24px] border border-[#1F242D] bg-[#0E1117] p-4 shadow-[0_20px_60px_rgba(0,0,0,0.85)] sm:p-5">
         {/* Header */}
@@ -124,18 +145,20 @@ export function TransferSheet({
           )}
         </div>
 
-        {/* Progress Bar */}
+        {/* Active Progress & Speed Metrics */}
         {!isFinished && (
           <div className="mt-4">
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#161B24]">
               <div
                 className="h-full rounded-full bg-[#2E95FF] transition-[width] duration-150 ease-out"
-                style={{ width: `${Math.max(progress, transfer.status === "transferring" ? 2 : 0)}%` }}
+                style={{
+                  width: `${Math.max(progress, transfer.status === "transferring" ? 2 : 0)}%`,
+                }}
               />
             </div>
 
-            <div className="tabular-nums mt-2 flex items-center justify-between text-[12px] text-[#8E97A4]">
-              <span>
+            <div className="tabular-nums mt-2 flex items-center justify-between gap-2 text-[12px] text-[#8E97A4]">
+              <span className="truncate">
                 {transfer.status === "transferring"
                   ? `${progress}% (${formatBytes(transfer.transferredBytes)} of ${formatBytes(transfer.totalBytes)})`
                   : transfer.status === "waiting-accept"
@@ -145,43 +168,48 @@ export function TransferSheet({
                       : "Negotiating encrypted direct channel"}
               </span>
               {transfer.status === "transferring" && (
-                <span className="font-medium text-[#F5F7FA]">
+                <span className="shrink-0 font-semibold text-[#F5F7FA]">
                   {formatSpeed(transfer.bytesPerSecond)}
                 </span>
               )}
             </div>
 
             {transfer.status === "transferring" && (
-              <div className="tabular-nums mt-1 flex items-center justify-between text-[12px] text-[#656E7B]">
+              <div className="tabular-nums mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[12px] text-[#757F8E]">
                 <span>{formatEta(transfer.etaSeconds)}</span>
-                <span className="inline-flex items-center gap-1">
-                  {transfer.storageMode === "opfs" && (
-                    <>
-                      <HardDrive className="h-3 w-3" aria-hidden="true" />
-                      Streaming to disk
-                    </>
-                  )}
-                  {transfer.safetyCode && `Safety code ${transfer.safetyCode}`}
-                </span>
+                <div className="flex items-center gap-3">
+                  <span>Avg {formatSpeed(transfer.averageBytesPerSecond)}</span>
+                  <span>Peak {formatSpeed(transfer.peakBytesPerSecond)}</span>
+                </div>
               </div>
             )}
           </div>
         )}
 
-        {/* Per-file SHA-256 Verified Summary */}
+        {/* Per-file SHA-256 Verified Summary + Average/Peak Speed */}
         {transfer.status === "completed" && (
-          <div className="mt-3 flex items-center justify-between rounded-[14px] border border-[#30D158]/25 bg-[#30D158]/8 px-3.5 py-2.5 text-[13px] text-[#30D158]">
-            <span className="inline-flex items-center gap-2 font-medium">
-              <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-              SHA-256 integrity verified
-            </span>
-            <button
-              type="button"
-              onClick={onDismiss}
-              className="cursor-pointer font-semibold text-[#F5F7FA] hover:underline"
-            >
-              Done
-            </button>
+          <div className="mt-3 space-y-2">
+            <div className="flex items-center justify-between rounded-[14px] border border-[#30D158]/25 bg-[#30D158]/8 px-3.5 py-2.5 text-[13px] text-[#30D158]">
+              <span className="inline-flex items-center gap-2 font-medium">
+                <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                SHA-256 integrity verified
+              </span>
+              <button
+                type="button"
+                onClick={onDismiss}
+                className="cursor-pointer font-semibold text-[#F5F7FA] hover:underline"
+              >
+                Done
+              </button>
+            </div>
+
+            {transfer.averageBytesPerSecond > 0 && (
+              <div className="tabular-nums flex flex-wrap items-center justify-between gap-2 px-1 text-[12px] text-[#8E97A4]">
+                <span>Average {formatSpeed(transfer.averageBytesPerSecond)}</span>
+                <span>Peak {formatSpeed(transfer.peakBytesPerSecond)}</span>
+                <span>{formatDuration(transfer.elapsedMs)}</span>
+              </div>
+            )}
           </div>
         )}
 
@@ -190,6 +218,82 @@ export function TransferSheet({
           <p className="mt-3 rounded-[14px] border border-[#FF453A]/30 bg-[#FF453A]/10 px-3.5 py-2.5 text-[13px] leading-relaxed text-[#F5F7FA]">
             {transfer.errorMessage}
           </p>
+        )}
+
+        {/* Collapsible Connection & Performance Diagnostics */}
+        {diag && (
+          <div className="mt-2.5 border-t border-[#1F242D]/80 pt-2">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDiagnostics((v) => !v)}
+                aria-expanded={showDiagnostics}
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 text-[12px] font-medium text-[#8E97A4] transition-colors duration-150 hover:text-[#F5F7FA]"
+              >
+                <Activity className="h-3.5 w-3.5 text-[#2E95FF]" aria-hidden="true" />
+                <span>Diagnostics</span>
+                {showDiagnostics ? (
+                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+
+              <div className="tabular-nums flex items-center gap-2.5 text-[11.5px] text-[#757F8E]">
+                {(transfer.storageMode === "opfs-sync" ||
+                  transfer.storageMode === "opfs-writable") && (
+                  <span className="inline-flex items-center gap-1">
+                    <HardDrive className="h-3 w-3" aria-hidden="true" />
+                    Disk stream
+                  </span>
+                )}
+                {transfer.safetyCode && <span>Code {transfer.safetyCode}</span>}
+              </div>
+            </div>
+
+            {showDiagnostics && (
+              <dl className="tabular-nums mt-2 grid grid-cols-2 gap-x-4 gap-y-2 rounded-[14px] border border-[#1F242D] bg-[#141922] p-3 text-[11.5px]">
+                <div>
+                  <dt className="text-[#757F8E]">ICE path</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">{diag.icePath}</dd>
+                </div>
+                <div>
+                  <dt className="text-[#757F8E]">Transport &amp; RTT</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                    {diag.protocol}
+                    {diag.rttMs !== null ? ` (${diag.rttMs} ms)` : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[#757F8E]">Adaptive chunk</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                    {formatBytes(diag.activeChunkBytes)}
+                    {diag.sctpMaxMessageBytes
+                      ? ` / ${formatBytes(diag.sctpMaxMessageBytes)} max`
+                      : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[#757F8E]">Buffer &amp; pauses</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                    {formatBytes(diag.highWatermarkBytes)} ({diag.backpressurePauses} waits)
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[#757F8E]">SHA-256 engine</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                    {diag.hashEngine === "web-worker" ? "Web Worker" : "Main thread"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[#757F8E]">I/O pipeline</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                    {formatStorageEngine(diag.storageEngine)}
+                  </dd>
+                </div>
+              </dl>
+            )}
+          </div>
         )}
       </div>
     </section>

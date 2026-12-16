@@ -1,11 +1,15 @@
 "use client";
 
-import { ShieldCheck, Lock, Wifi, X, AlertTriangle } from "lucide-react";
+import { ShieldCheck, Lock, Wifi, X, AlertTriangle, Cpu } from "lucide-react";
+import { detectDeviceCapabilities } from "@/lib/adaptive";
+import { formatBytes } from "@/lib/format";
 
 interface SecurityInfoModalProps {
   strictLanOnly: boolean;
   onToggleStrictLan: (next: boolean) => void;
   isSecureContext: boolean;
+  isIOS: boolean;
+  isSafari: boolean;
   signalingEndpoint: string;
   onClose: () => void;
 }
@@ -14,9 +18,12 @@ export function SecurityInfoModal({
   strictLanOnly,
   onToggleStrictLan,
   isSecureContext,
+  isIOS,
+  isSafari,
   signalingEndpoint,
   onClose,
 }: SecurityInfoModalProps) {
+  const caps = detectDeviceCapabilities(isIOS, isSafari);
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 sm:items-center sm:px-4"
@@ -65,6 +72,19 @@ export function SecurityInfoModal({
               <p className="mt-0.5">
                 Files travel directly between browsers over DTLS-encrypted WebRTC DataChannels with
                 SHA-256 verification. File contents never touch any server.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-start gap-3 rounded-[16px] border border-[#1F242D] bg-[#141922] p-3.5">
+            <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[#2E95FF]" aria-hidden="true" />
+            <div>
+              <p className="font-medium text-[#F5F7FA]">Adaptive transfer engine</p>
+              <p className="tabular-nums mt-0.5">
+                {caps.supportsWebWorker ? "Web Worker SHA-256" : "Main-thread SHA-256"},{" "}
+                {caps.supportsOpfs ? "OPFS disk batching" : "Memory fallback"},{" "}
+                up to {formatBytes(caps.maxSafeChunkBytes)} adaptive chunks and{" "}
+                {formatBytes(caps.recommendedHighWatermarkBytes)} buffer window.
               </p>
             </div>
           </div>

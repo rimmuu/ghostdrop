@@ -93,6 +93,7 @@ export function useGhostDrop() {
       sendSignal: (msg) => signalingRef.current?.send(msg) ?? false,
       getPeer: (peerId) => peersRef.current.find((p) => p.id === peerId),
       isSafari: () => profileRef.current.isSafari,
+      isIOS: () => profileRef.current.isIOS,
       onLanStatusUpdate: (peerId: string, status: LanTrustStatus, rttMs?: number) => {
         setAllPeers((prev) =>
           prev.map((p) =>
