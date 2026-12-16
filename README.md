@@ -2,6 +2,10 @@
 
 Cross-platform, zero-cost, peer-to-peer encrypted file transfer Progressive Web App (PWA) inspired by Apple AirDrop. Open GhostDrop on two devices connected to the same Wi-Fi — no accounts, no QR codes, no cloud uploads.
 
+- **Live Production App:** https://ghostdrop-fawn.vercel.app
+- **Signaling Health Endpoint:** https://ghostdrop-signaling.dwikgaming17.workers.dev/health
+- **Repository:** https://github.com/rimmuu/ghostdrop
+
 ---
 
 ## Key Features
@@ -84,6 +88,16 @@ cd worker
 npm run typecheck
 npm test
 ```
+
+### Verified Test Summary
+- **Unit & Security Suites (`vitest`):** 12/12 passing (5 frontend SHA-256/safety-code/sanitization/Safari-limit tests + 7 Cloudflare Worker protocol schema, 32 KB cap, SDP validation, and IPv4/IPv6 `/64` bucket tests).
+- **Production Edge Origin Isolation:** Verified `Origin: https://evil.example` rejected with `HTTP 403 Origin not allowed`, `Origin: https://ghostdrop-fawn.vercel.app` accepted for WebSocket upgrade, and `/health` returning `HTTP 200` (`storage: "none"`, `relay: "none"`).
+- **Simulated Two-Tab Browser Verification (Local & Live Production HTTPS):**
+  - Automatic discovery under default **Strict same-Wi-Fi filter (ON)** with green `Verified on the same Wi-Fi` shield badges.
+  - Decline flow (`111 B` text) and mid-flight Cancel flow (`12.0 MB` binary).
+  - Multi-file Accept transfers (`111 B + 4.00 MB` local; `77 B + 2.00 MB` live HTTPS production over Cloudflare Edge with zero local servers running), OPFS disk streaming, 4-digit DTLS Safety Codes, and bit-for-bit host `shasum -a 256` match on all downloaded files.
+  - Responsive `390×844` iPhone viewport check with zero horizontal overflow.
+- **Physical Device Verification (iPhone Safari ↔ MacBook):** Ready to run directly on https://ghostdrop-fawn.vercel.app (not yet executed by automated tests).
 
 ---
 
