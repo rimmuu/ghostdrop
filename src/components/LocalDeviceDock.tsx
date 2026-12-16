@@ -47,12 +47,12 @@ export function LocalDeviceDock({
   return (
     <footer
       aria-hidden={hidden}
-      className={`safe-bottom relative z-20 flex w-full flex-col items-center px-4 pt-2 text-center transition-opacity duration-200 ${
+      className={`safe-bottom safe-x relative z-20 flex w-full flex-col items-center pt-2 text-center transition-opacity duration-200 ${
         hidden ? "pointer-events-none opacity-0" : "opacity-100"
       }`}
     >
       {/* Emitter Dot Anchor */}
-      <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full border border-[#2E95FF]/35 bg-[#0066E6]/15">
+      <div className="mb-2.5 flex h-11 w-11 items-center justify-center rounded-full border border-[#2E95FF]/35 bg-[#0066E6]/15 sm:mb-3">
         <span className="h-3.5 w-3.5 rounded-full bg-[#2E95FF] shadow-[0_0_16px_rgba(46,149,255,0.75)]" />
       </div>
 
@@ -123,13 +123,13 @@ export function LocalDeviceDock({
       <p className="mt-0.5 text-[13px] text-[#8E97A4]">
         You on {profile.os} {profile.browser}
       </p>
-      <p className="mt-1.5 text-[12px] text-[#656E7B]">
+      <p className="mt-1 text-[12px] text-[#656E7B] sm:mt-1.5">
         {peerCount > 0
           ? "Tap a device or drop files anywhere to send"
-          : "Encrypted peer-to-peer transfers, zero cloud storage"}
+          : "Direct encrypted transfers, zero cloud storage"}
       </p>
 
-      <p className="mt-3 text-[11.5px] tracking-[-0.005em] text-[#757F8E]">
+      <p className="mt-2.5 text-[11.5px] tracking-[-0.005em] text-[#757F8E] sm:mt-3">
         Designed &amp; engineered by{" "}
         <a
           href="https://github.com/rimmuu"

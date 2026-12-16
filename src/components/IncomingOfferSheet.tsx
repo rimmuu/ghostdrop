@@ -63,14 +63,16 @@ export function IncomingOfferSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 px-0 sm:items-center sm:px-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="incoming-offer-title"
     >
-      <div className="animate-sheet-enter safe-bottom w-full rounded-t-[28px] border border-[#1F242D] bg-[#0E1117] px-5 pt-5 sm:max-w-[420px] sm:rounded-[24px] sm:p-6">
+      <div className="animate-sheet-enter flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[26px] border-t border-[#1F242D] bg-[#0B0E14] sm:max-w-[420px] sm:rounded-[24px] sm:border">
         {/* Grab handle on mobile */}
-        <div className="mx-auto mb-4 h-1 w-9 rounded-full bg-[#2C3442] sm:hidden" aria-hidden="true" />
+        <div className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-[#2C3442] sm:hidden" aria-hidden="true" />
+
+        <div className="safe-sheet-bottom min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pt-4 sm:p-6">
 
         {/* Sender Identity */}
         <div className="flex items-start gap-3.5">
@@ -112,11 +114,11 @@ export function IncomingOfferSheet({
         </div>
 
         {/* File List */}
-        <ul className="mt-4 max-h-[210px] space-y-1.5 overflow-y-auto pr-1">
+        <ul className="mt-4 max-h-[210px] divide-y divide-[#1A1F28] overflow-y-auto overscroll-contain rounded-[14px] bg-[#12161E]">
           {offer.files.map((file) => (
             <li
               key={file.id}
-              className="flex items-center justify-between gap-3 rounded-[14px] border border-[#1F242D] bg-[#141922] px-3.5 py-2.5"
+              className="flex items-center justify-between gap-3 px-3.5 py-2.5"
             >
               <div className="flex min-w-0 items-center gap-2.5">
                 <FileIcon mime={file.type} name={file.name} />
@@ -147,6 +149,7 @@ export function IncomingOfferSheet({
           >
             Accept
           </button>
+        </div>
         </div>
       </div>
     </div>

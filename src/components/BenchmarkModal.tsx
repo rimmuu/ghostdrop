@@ -4,6 +4,8 @@ import { useState } from "react";
 import {
   Activity,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Cpu,
   Gauge,
@@ -18,12 +20,16 @@ import {
   type LocalBenchmarkCaseResult,
 } from "@/lib/benchmark";
 import { formatBytes, formatSpeed } from "@/lib/format";
-import type { PeerDevice } from "@/lib/types";
+import type { PeerDevice, TransportProfile } from "@/lib/types";
 
 interface BenchmarkModalProps {
   state: BenchmarkRunState;
   peers: PeerDevice[];
   localDeviceLabel: string;
+  transportProfile: TransportProfile;
+  strictLanOnly: boolean;
+  isIOS: boolean;
+  isSafari: boolean;
   onRunLocalOnly: () => void;
   onRunPeerBenchmark: (peer: PeerDevice) => void;
   onCancel: () => void;
@@ -41,11 +47,11 @@ function LocalResultsList({
   return (
     <div className="space-y-2">
       <h3 className="text-[12px] font-semibold text-[#8E97A4]">{title}</h3>
-      <ul className="space-y-1.5">
+      <ul className="divide-y divide-[#1A1F28] overflow-hidden rounded-[14px] bg-[#12161E]">
         {results.map((r) => (
           <li
             key={r.id}
-            className="tabular-nums flex items-center justify-between gap-3 rounded-[12px] border border-[#1F242D] bg-[#141922] px-3 py-2 text-[12px]"
+            className="tabular-nums flex items-center justify-between gap-3 px-3.5 py-2.5 text-[12.5px]"
           >
             <div className="flex min-w-0 items-center gap-2">
               {r.category === "hash" ? (
@@ -80,6 +86,10 @@ export function BenchmarkModal({
   state,
   peers,
   localDeviceLabel,
+  transportProfile,
+  strictLanOnly,
+  isIOS,
+  isSafari,
   onRunLocalOnly,
   onRunPeerBenchmark,
   onCancel,
@@ -87,7 +97,9 @@ export function BenchmarkModal({
 }: BenchmarkModalProps) {
   const [selectedPeerId, setSelectedPeerId] = useState<string>(peers[0]?.id ?? "");
   const [copied, setCopied] = useState(false);
+  const [showTechDetails, setShowTechDetails] = useState(true);
 
+  const isWebKit = isIOS || isSafari;
   const activePeer =
     peers.find((p) => p.id === selectedPeerId) ?? peers[0] ?? null;
 
@@ -115,7 +127,6 @@ export function BenchmarkModal({
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      // Fallback textarea copy for older iOS Safari contexts
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.style.position = "fixed";
@@ -131,7 +142,7 @@ export function BenchmarkModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 sm:items-center sm:px-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="benchmark-modal-title"
@@ -140,24 +151,30 @@ export function BenchmarkModal({
       }}
     >
       <div
-        className="animate-sheet-enter safe-bottom flex max-h-[88dvh] w-full flex-col rounded-t-[28px] border border-[#1F242D] bg-[#0E1117] px-5 pt-5 sm:max-w-[600px] sm:rounded-[24px] sm:p-6"
+        className="animate-sheet-enter flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[26px] border-t border-[#1F242D] bg-[#0B0E14] sm:max-w-[580px] sm:rounded-[24px] sm:border"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Mobile grab handle */}
+        <div
+          className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-[#2C3442] sm:hidden"
+          aria-hidden="true"
+        />
+
         {/* Header */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-full border border-[#2E95FF]/35 bg-[#0066E6]/15 text-[#2E95FF]">
+        <div className="flex shrink-0 items-center justify-between gap-3 px-5 pt-3 pb-3 sm:px-6 sm:pt-5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0066E6]/15 text-[#2E95FF]">
               <Gauge className="h-4 w-4" aria-hidden="true" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2
                 id="benchmark-modal-title"
-                className="text-[17px] font-semibold tracking-[-0.02em] text-[#F5F7FA]"
+                className="truncate text-[17px] font-semibold tracking-[-0.02em] text-[#F5F7FA]"
               >
-                Advanced diagnostics &amp; benchmark
+                Advanced Diagnostics
               </h2>
-              <p className="text-[12px] text-[#8E97A4]">
-                Isolates raw WebRTC, channel mode, chunk/buffer size, SHA-256, and OPFS
+              <p className="truncate text-[12px] text-[#8E97A4]">
+                Transport internals and peer-to-peer benchmarks
               </p>
             </div>
           </div>
@@ -165,123 +182,172 @@ export function BenchmarkModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close benchmark modal"
-            className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#8E97A4] transition-colors duration-150 hover:bg-[#161B24] hover:text-[#F5F7FA]"
+            aria-label="Close advanced diagnostics"
+            className="-mr-2 flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#8E97A4] transition-colors duration-150 hover:bg-[#161B24] hover:text-[#F5F7FA]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
-        {/* Controls */}
-        <div className="mt-4 space-y-2.5">
-          {peers.length > 0 && !isRunning && (
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <label htmlFor="benchmark-peer-select" className="sr-only">
-                Target peer for WebRTC benchmark
-              </label>
-              <select
-                id="benchmark-peer-select"
-                value={activePeer?.id ?? ""}
-                onChange={(e) => setSelectedPeerId(e.target.value)}
-                className="min-h-[44px] flex-1 rounded-full border border-[#2C3442] bg-[#161B24] px-4 text-[14px] font-medium text-[#F5F7FA]"
-              >
-                {peers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.os} {p.browser})
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={!activePeer}
-                onClick={() => activePeer && onRunPeerBenchmark(activePeer)}
-                className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-full bg-[#0066E6] px-5 text-[14px] font-semibold text-white transition-colors duration-150 hover:bg-[#0074FF] disabled:opacity-50"
-              >
-                <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Run P2P benchmark</span>
-              </button>
-            </div>
-          )}
+        {/* Scrollable Body */}
+        <div className="safe-sheet-bottom min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 sm:px-6 sm:pb-6">
+          {/* Technical Details (moved from Connection & Security) */}
+          <div className="overflow-hidden rounded-[14px] bg-[#12161E]">
+            <button
+              type="button"
+              onClick={() => setShowTechDetails((v) => !v)}
+              aria-expanded={showTechDetails}
+              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between px-3.5 py-2.5 text-left text-[13px] font-medium text-[#F5F7FA] transition-colors hover:bg-[#161B24]"
+            >
+              <span>Technical overview</span>
+              {showTechDetails ? (
+                <ChevronUp className="h-4 w-4 text-[#8E97A4]" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-4 w-4 text-[#8E97A4]" aria-hidden="true" />
+              )}
+            </button>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {!isRunning ? (
-              <button
-                type="button"
-                onClick={onRunLocalOnly}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-[#2C3442] bg-[#161B24] px-4 text-[13px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:bg-[#1E2532]"
-              >
-                <Activity className="h-3.5 w-3.5 text-[#2E95FF]" aria-hidden="true" />
-                <span>Run local SHA-256 &amp; OPFS only</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onCancel}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-[#FF453A]/40 bg-[#FF453A]/15 px-4 text-[13px] font-semibold text-[#FF453A] transition-colors duration-150 hover:bg-[#FF453A]/25"
-              >
-                <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Stop benchmark</span>
-              </button>
-            )}
-
-            {hasResults && (
-              <button
-                type="button"
-                onClick={() => void handleCopy()}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-[#2C3442] bg-[#161B24] px-4 text-[13px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:bg-[#1E2532]"
-              >
-                {copied ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-[#30D158]" aria-hidden="true" />
-                    <span className="text-[#30D158]">Copied report</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5 text-[#8E97A4]" aria-hidden="true" />
-                    <span>Copy full report</span>
-                  </>
-                )}
-              </button>
+            {showTechDetails && (
+              <dl className="divide-y divide-[#1A1F28] border-t border-[#1A1F28] px-3.5 text-[12px] leading-relaxed">
+                <div className="py-2.5">
+                  <dt className="font-medium text-[#F5F7FA]">Active transfer mode</dt>
+                  <dd className="mt-0.5 text-[#8E97A4]">
+                    {transportProfile === "v1.3-adaptive"
+                      ? isWebKit
+                        ? "Adaptive — single ordered WebRTC DataChannel, 16 KB chunks, 256 KB buffer, and sequential OPFS disk writes tuned for Safari."
+                        : "Adaptive — single ordered WebRTC DataChannel adjusting chunk and buffer size from measured receiver throughput, with sequential OPFS writes."
+                      : "Compatibility — legacy dual unordered WebRTC DataChannels with bandwidth-delay product buffering."}
+                  </dd>
+                </div>
+                <div className="py-2.5">
+                  <dt className="font-medium text-[#F5F7FA]">Local discovery &amp; verification</dt>
+                  <dd className="mt-0.5 text-[#8E97A4]">
+                    Opaque HMAC network grouping paired with an active host-only mDNS WebRTC
+                    probe (iceServers: []) so shared-IP CGNAT peers are not trusted automatically.
+                    Strict Wi-Fi filter is {strictLanOnly ? "enabled" : "disabled"}.
+                  </dd>
+                </div>
+                <div className="py-2.5">
+                  <dt className="font-medium text-[#F5F7FA]">Encryption, hashing &amp; storage</dt>
+                  <dd className="mt-0.5 text-[#8E97A4]">
+                    Direct DTLS-encrypted DataChannels with 4-digit certificate Safety Codes,
+                    Web Worker SHA-256 verification, and OPFS streaming. Zero cloud storage and no
+                    TURN relays.
+                  </dd>
+                </div>
+              </dl>
             )}
           </div>
 
-          {peers.length === 0 && !isRunning && (
-            <p className="text-[12px] text-[#757F8E]">
-              Open GhostDrop on a second device on this Wi-Fi to run the peer-to-peer WebRTC
-              matrix.
-            </p>
-          )}
-        </div>
-
-        {/* Progress Bar */}
-        {(isRunning || state.phase === "error" || state.phase === "declined") && (
-          <div className="mt-3 rounded-[14px] border border-[#1F242D] bg-[#141922] p-3">
-            <div className="flex items-center justify-between gap-2 text-[12px]">
-              <span className="truncate font-medium text-[#F5F7FA]">
-                {state.currentStepLabel}
-              </span>
-              {isRunning && (
-                <span className="tabular-nums shrink-0 text-[#2E95FF]">{progressPct}%</span>
-              )}
-            </div>
-            {isRunning && (
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#1F242D]">
-                <div
-                  className="h-full rounded-full bg-[#2E95FF] transition-[width] duration-200"
-                  style={{ width: `${Math.max(4, progressPct)}%` }}
-                />
+          {/* Benchmark Controls */}
+          <div className="space-y-2.5">
+            {peers.length > 0 && !isRunning && (
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <label htmlFor="benchmark-peer-select" className="sr-only">
+                  Target peer for WebRTC benchmark
+                </label>
+                <select
+                  id="benchmark-peer-select"
+                  value={activePeer?.id ?? ""}
+                  onChange={(e) => setSelectedPeerId(e.target.value)}
+                  className="min-h-[44px] flex-1 rounded-full bg-[#161B24] px-4 text-[14px] font-medium text-[#F5F7FA] outline-none ring-1 ring-[#232B38] focus:ring-[#2E95FF]"
+                >
+                  {peers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.os} {p.browser})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!activePeer}
+                  onClick={() => activePeer && onRunPeerBenchmark(activePeer)}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-full bg-[#0066E6] px-5 text-[14px] font-semibold text-white transition-colors duration-150 hover:bg-[#0074FF] disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Run P2P benchmark</span>
+                </button>
               </div>
             )}
-            {state.errorMessage && (
-              <p className="mt-1.5 text-[12px] text-[#FF453A]">{state.errorMessage}</p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {!isRunning ? (
+                <button
+                  type="button"
+                  onClick={onRunLocalOnly}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full bg-[#161B24] px-4 text-[13px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:bg-[#1E2532]"
+                >
+                  <Activity className="h-3.5 w-3.5 text-[#2E95FF]" aria-hidden="true" />
+                  <span>Run local SHA-256 &amp; OPFS only</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onCancel}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full bg-[#FF453A]/15 px-4 text-[13px] font-semibold text-[#FF453A] transition-colors duration-150 hover:bg-[#FF453A]/25"
+                >
+                  <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Stop benchmark</span>
+                </button>
+              )}
+
+              {hasResults && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopy()}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full bg-[#161B24] px-4 text-[13px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:bg-[#1E2532]"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-[#30D158]" aria-hidden="true" />
+                      <span className="text-[#30D158]">Copied report</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5 text-[#8E97A4]" aria-hidden="true" />
+                      <span>Copy full report</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {peers.length === 0 && !isRunning && (
+              <p className="text-[12px] text-[#757F8E]">
+                Open GhostDrop on a second device on this Wi-Fi to run the peer-to-peer WebRTC
+                matrix.
+              </p>
             )}
           </div>
-        )}
 
-        {/* Results Scroll Area */}
-        <div className="mt-4 flex-1 space-y-4 overflow-y-auto pr-1">
+          {/* Progress Bar */}
+          {(isRunning || state.phase === "error" || state.phase === "declined") && (
+            <div className="rounded-[14px] bg-[#12161E] p-3.5">
+              <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                <span className="truncate font-medium text-[#F5F7FA]">
+                  {state.currentStepLabel}
+                </span>
+                {isRunning && (
+                  <span className="tabular-nums shrink-0 text-[#2E95FF]">{progressPct}%</span>
+                )}
+              </div>
+              {isRunning && (
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#1F242D]">
+                  <div
+                    className="h-full rounded-full bg-[#2E95FF] transition-[width] duration-200"
+                    style={{ width: `${Math.max(4, progressPct)}%` }}
+                  />
+                </div>
+              )}
+              {state.errorMessage && (
+                <p className="mt-1.5 text-[12px] text-[#FF453A]">{state.errorMessage}</p>
+              )}
+            </div>
+          )}
+
+          {/* Connection Metadata */}
           {state.connectionMeta && (
-            <div className="tabular-nums flex flex-wrap gap-x-4 gap-y-1 rounded-[12px] border border-[#1F242D] bg-[#141922] px-3 py-2 text-[11.5px] text-[#8E97A4]">
+            <div className="tabular-nums flex flex-wrap gap-x-4 gap-y-1 rounded-[14px] bg-[#12161E] px-3.5 py-2.5 text-[12px] text-[#8E97A4]">
               <span>
                 ICE <strong className="text-[#F5F7FA]">{state.connectionMeta.icePath}</strong>
               </span>
@@ -307,17 +373,15 @@ export function BenchmarkModal({
             </div>
           )}
 
+          {/* Raw WebRTC Matrix Results */}
           {state.webrtcResults.length > 0 && (
             <div className="space-y-2">
               <h3 className="text-[12px] font-semibold text-[#8E97A4]">
-                Raw WebRTC matrix (synthetic memory only — zero disk, zero SHA-256)
+                Raw WebRTC matrix (synthetic memory only)
               </h3>
-              <ul className="space-y-1.5">
+              <ul className="divide-y divide-[#1A1F28] overflow-hidden rounded-[14px] bg-[#12161E]">
                 {state.webrtcResults.map((r) => (
-                  <li
-                    key={r.id}
-                    className="tabular-nums rounded-[12px] border border-[#1F242D] bg-[#141922] px-3 py-2.5 text-[12px]"
-                  >
+                  <li key={r.id} className="tabular-nums px-3.5 py-2.5 text-[12.5px]">
                     <div className="flex items-start justify-between gap-2">
                       <span className="font-medium text-[#F5F7FA]">{r.label}</span>
                       {r.status === "ok" ? (

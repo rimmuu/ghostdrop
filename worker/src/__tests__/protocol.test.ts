@@ -112,7 +112,7 @@ describe("Network bucket normalization", () => {
       bucketInput: "local-dev-lan",
       roomScope: "local-dev",
     });
-    expect(normalizeNetworkBucket("192.168.1.6")).toEqual({
+    expect(normalizeNetworkBucket("192.168.1.10")).toEqual({
       bucketInput: "local-dev-lan",
       roomScope: "local-dev",
     });

@@ -2,7 +2,11 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
-  allowedDevOrigins: ["192.168.1.6", "localhost", "127.0.0.1"],
+  allowedDevOrigins: [
+    "localhost",
+    "127.0.0.1",
+    ...(process.env.DEV_ALLOWED_ORIGIN ? [process.env.DEV_ALLOWED_ORIGIN] : []),
+  ],
   async headers() {
     return [
       {

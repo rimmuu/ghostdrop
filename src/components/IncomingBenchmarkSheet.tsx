@@ -16,12 +16,17 @@ export function IncomingBenchmarkSheet({
 }: IncomingBenchmarkSheetProps) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 sm:items-center sm:px-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="incoming-benchmark-title"
     >
-      <div className="animate-sheet-enter safe-bottom w-full rounded-t-[28px] border border-[#1F242D] bg-[#0E1117] px-5 pt-5 sm:max-w-[400px] sm:rounded-[24px] sm:p-6">
+      <div className="animate-sheet-enter flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[26px] border-t border-[#1F242D] bg-[#0B0E14] sm:max-w-[400px] sm:rounded-[24px] sm:border">
+        <div
+          className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-[#2C3442] sm:hidden"
+          aria-hidden="true"
+        />
+        <div className="safe-sheet-bottom min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pt-4 sm:p-6">
         <div className="flex items-start gap-3.5">
           <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[#2E95FF]/35 bg-[#0066E6]/15 text-[#2E95FF]">
             <Gauge className="h-5 w-5" aria-hidden="true" />
@@ -69,6 +74,7 @@ export function IncomingBenchmarkSheet({
           >
             Accept
           </button>
+        </div>
         </div>
       </div>
     </div>

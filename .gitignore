@@ -24,4 +24,5 @@ worker/.dev.vars
 # OS / Misc
 .DS_Store
 *.log
+*.tsbuildinfo
 coverage/

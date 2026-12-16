@@ -3,7 +3,6 @@
 Cross-platform, zero-cost, peer-to-peer encrypted file transfer Progressive Web App (PWA) inspired by Apple AirDrop. Open GhostDrop on two devices connected to the same Wi-Fi — no accounts, no QR codes, no cloud uploads.
 
 - **Live Production App:** https://ghostdrop-fawn.vercel.app
-- **Signaling Health Endpoint:** https://ghostdrop-signaling.dwikgaming17.workers.dev/health
 - **Repository:** https://github.com/rimmuu/ghostdrop
 
 ---

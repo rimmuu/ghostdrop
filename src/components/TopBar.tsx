@@ -47,7 +47,7 @@ export function TopBar({
   })();
 
   return (
-    <header className="safe-top relative z-20 flex w-full items-center justify-between px-4 pb-2 sm:px-6 lg:px-8">
+    <header className="safe-top safe-x relative z-20 flex w-full items-center justify-between pb-2 sm:px-6 lg:px-8">
       <div className="flex items-center gap-2.5">
         <div
           className="flex h-8 w-8 items-center justify-center rounded-full border border-[#1F242D] bg-[#0E1117]"
@@ -79,8 +79,8 @@ export function TopBar({
         <button
           type="button"
           onClick={onOpenSecurity}
-          aria-label="Network and security details"
-          className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-[#1F242D] bg-[#0E1117] px-3.5 text-[13px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:border-[#2C3442] hover:bg-[#161B24] active:scale-[0.98]"
+          aria-label="Connection and security"
+          className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border border-[#1F242D] bg-[#0B0E14] px-3.5 text-[13px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:border-[#2C3442] hover:bg-[#161B24] active:scale-[0.98]"
         >
           <span className={`h-2 w-2 rounded-full ${statusMeta.dotClass}`} aria-hidden="true" />
           <span>{statusMeta.label}</span>

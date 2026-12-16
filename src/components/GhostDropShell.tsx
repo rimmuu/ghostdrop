@@ -17,7 +17,6 @@ export function GhostDropShell() {
   const {
     profile,
     signalingState,
-    signalingUrl,
     peers,
     verifiedCount,
     hiddenUnverifiedCount,
@@ -70,7 +69,7 @@ export function GhostDropShell() {
 
   return (
     <div
-      className="relative flex min-h-dvh w-full flex-col bg-black text-[#F5F7FA]"
+      className="relative flex min-h-dvh w-full flex-col overflow-x-hidden bg-black text-[#F5F7FA]"
       onDragEnter={(e) => {
         if (!e.dataTransfer?.types?.includes("Files")) return;
         e.preventDefault();
@@ -166,9 +165,6 @@ export function GhostDropShell() {
           transportProfile={transportProfile}
           onSelectTransportProfile={setTransportProfile}
           isSecureContext={profile.isSecureContext}
-          isIOS={profile.isIOS}
-          isSafari={profile.isSafari}
-          signalingEndpoint={signalingUrl}
           onOpenBenchmark={() => {
             setSecurityOpen(false);
             setBenchmarkOpen(true);
@@ -193,6 +189,10 @@ export function GhostDropShell() {
           state={benchmarkState}
           peers={peers}
           localDeviceLabel={`${profile.name} (${profile.os} ${profile.browser})`}
+          transportProfile={transportProfile}
+          strictLanOnly={strictLanOnly}
+          isIOS={profile.isIOS}
+          isSafari={profile.isSafari}
           onRunLocalOnly={() => void runLocalBenchmark()}
           onRunPeerBenchmark={(peer) => void runPeerBenchmark(peer)}
           onCancel={cancelBenchmark}

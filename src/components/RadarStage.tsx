@@ -63,7 +63,7 @@ export function RadarStage({
   return (
     <main
       id="main-content"
-      className="relative flex flex-1 flex-col items-center justify-center overflow-hidden px-4"
+      className="safe-x relative flex flex-1 flex-col items-center justify-center overflow-hidden"
       aria-live="polite"
     >
       {/* Signature Concentric OLED Proximity Radar — radiates seamlessly from the bottom emitter */}
@@ -109,10 +109,10 @@ export function RadarStage({
             </h1>
             <p className="mt-2 text-[14px] leading-relaxed text-[#8E97A4]">
               {signalingState === "offline"
-                ? "Connect to Wi-Fi to discover devices around you."
+                ? "Connect to Wi-Fi to discover nearby devices."
                 : signalingState === "error"
-                  ? "Unable to reach the signaling service. Retrying automatically."
-                  : "Open GhostDrop on another phone or computer on this Wi-Fi to transfer files directly."}
+                  ? "Unable to reach discovery service. Retrying automatically."
+                  : "Open GhostDrop on another phone or computer on this Wi-Fi to send files directly."}
             </p>
             {hiddenUnverifiedCount > 0 && (
               <button
@@ -126,7 +126,7 @@ export function RadarStage({
             )}
           </div>
         ) : useArcLayout ? (
-          <div className="relative h-full min-h-[340px] w-full">
+          <div className="relative h-full min-h-[260px] w-full sm:min-h-[340px]">
             {peers.map((peer, index) => {
               const coords = ARC_POSITIONS[peers.length][index];
               const peerTransfer =

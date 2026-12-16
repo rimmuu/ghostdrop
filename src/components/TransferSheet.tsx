@@ -91,7 +91,7 @@ export function TransferSheet({
       aria-live="polite"
       className="animate-sheet-enter fixed inset-x-0 bottom-0 z-40 mx-auto w-full px-3 pb-3 sm:bottom-5 sm:max-w-[468px] sm:px-0"
     >
-      <div className="safe-bottom rounded-[24px] border border-[#1F242D] bg-[#0E1117] p-4 shadow-[0_20px_60px_rgba(0,0,0,0.85)] sm:p-5">
+      <div className="safe-sheet-bottom max-h-[82dvh] overflow-y-auto overscroll-contain rounded-[24px] border border-[#1F242D] bg-[#0B0E14] p-4 shadow-[0_20px_60px_rgba(0,0,0,0.85)] sm:p-5">
         {/* Header */}
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
@@ -252,7 +252,7 @@ export function TransferSheet({
             </div>
 
             {showDiagnostics && (
-              <dl className="tabular-nums mt-2 grid grid-cols-2 gap-x-4 gap-y-2 rounded-[14px] border border-[#1F242D] bg-[#141922] p-3 text-[11.5px]">
+              <dl className="tabular-nums mt-2 grid grid-cols-2 gap-x-4 gap-y-2 rounded-[14px] bg-[#12161E] p-3 text-[11.5px]">
                 <div className="col-span-2">
                   <dt className="text-[#757F8E]">Transport profile</dt>
                   <dd className="mt-0.5 font-medium text-[#F5F7FA]">
