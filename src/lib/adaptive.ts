@@ -1,3 +1,7 @@
+import type { TransportProfile } from "./types";
+
+export type PeerPairKind = "safari-safari" | "safari-mixed" | "non-safari";
+
 export interface DeviceCapabilities {
   isIOS: boolean;
   isSafari: boolean;
@@ -57,6 +61,25 @@ export function decodeChunkFrame(
   };
 }
 
+export function isPeerWebKitSafari(peer?: { os: string; browser: string }): boolean {
+  if (!peer) return false;
+  return (
+    peer.os === "iPhone" ||
+    peer.os === "iPad" ||
+    peer.browser.toLowerCase() === "safari"
+  );
+}
+
+export function classifyPeerPair(
+  localIsSafariOrIOS: boolean,
+  peer?: { os: string; browser: string }
+): PeerPairKind {
+  const peerSafari = isPeerWebKitSafari(peer);
+  if (localIsSafariOrIOS && peerSafari) return "safari-safari";
+  if (localIsSafariOrIOS || peerSafari) return "safari-mixed";
+  return "non-safari";
+}
+
 export function detectDeviceCapabilities(
   isIOS: boolean,
   isSafari: boolean
@@ -81,18 +104,14 @@ export function detectDeviceCapabilities(
       typeof navigator !== "undefined" &&
       "storage" in navigator &&
       typeof navigator.storage?.getDirectory === "function",
-    // Read-ahead blocks minimize iOS sandbox / Files IPC round-trips
     recommendedReadBlockBytes: isConstrainedMobile ? 2 * MB : 4 * MB,
-    // Batch contiguous OPFS sync writes into 1-2 MB (mobile) / 4 MB (desktop) flushes
     recommendedWriteBatchBytes: isConstrainedMobile ? 2 * MB : 4 * MB,
-    // BDP-aligned starting watermark prevents Wi-Fi router queue bufferbloat (4 MB spiked RTT to 46 ms!)
+    // Defaults used by v1.2 fallback; v1.3 Adaptive overrides conservatively per pairKind
     initialHighWatermarkBytes: isConstrainedMobile ? 512 * KB : 1 * MB,
     minHighWatermarkBytes: 256 * KB,
     maxHighWatermarkBytes: isConstrainedMobile ? 2 * MB : 4 * MB,
     recommendedLowThresholdBytes: isConstrainedMobile ? 256 * KB : 512 * KB,
-    // 64 KB is the proven cross-browser sweet spot on WebKit/dcSCTP; allow 128 KB probe on iOS and 256 KB on desktop
     maxSafeChunkBytes: isIOS ? 128 * KB : 256 * KB,
-    // 2 parallel reliable unordered data channels eliminate per-stream HoL blocking & keep queues balanced
     dataChannelCount: 2,
   };
 }
@@ -110,53 +129,121 @@ export function resolveNegotiatedMaxPayload(
 }
 
 /**
- * Evidence-based Adaptive Transfer Controller (v1.2).
+ * Benchmark-Driven Adaptive Transfer Controller (v1.3) with v1.2 Fallback.
  *
- * Key fixes over v1.1:
- * 1. Never shrinks chunk size because of normal buffer drain times (eliminates the 16 KB death-spiral).
- * 2. Keeps 64 KB (minus 12-byte header) as the stable baseline floor whenever SCTP maxMessageSize >= 64 KB.
- * 3. Uses BDP-aligned send watermarks (`2.5 * throughput * clampedRTT`) bounded to prevent Wi-Fi bufferbloat.
- * 4. Probes larger chunks (128 KB / 256 KB) ONLY under low-RTT healthy throughput and automatically rolls
- *    back to 64 KB if throughput regresses after a step-up.
+ * Physical-device benchmark evidence (iPhone XR, iPhone 16 Pro Max, Mac Chrome):
+ * - Single ordered DataChannel + 16 KB chunks + 256 KB buffer outperformed larger
+ *   chunks, larger buffers, and dual unordered channels across all three real Wi-Fi pairs.
+ * - On non-Safari desktop links, single ordered 64 KB chunks saturate 20+ MB/s with zero
+ *   out-of-order OPFS flushes.
+ *
+ * v1.3 Adaptive strategy:
+ * - Always uses 1 ordered bulk data channel (zero out-of-order OPFS churn, single-pass SHA-256).
+ * - safari-safari: conservatively locks 16 KB chunks / 256 KB buffer (proven highest on physical iPhones).
+ * - safari-mixed: starts at 16 KB / 256 KB; only probes 32 KB / 512 KB if ACTUAL measured receiver
+ *   throughput >= 2.5 MB/s and RTT <= 20 ms, reverting if receiver throughput doesn't improve >= 10%.
+ * - non-safari: starts at 64 KB / 512 KB; adapts both down (16 KB / 256 KB if receiver < 2 MB/s)
+ *   and up (128 KB / 1 MB if receiver >= 8 MB/s & RTT <= 15 ms), reverting unless receiver throughput
+ *   actually improves >= 10%.
+ * - v1.2-fallback: preserves exact v1.2 dual unordered channels & 64 KB / 512 KB-2 MB BDP behavior.
  */
 export class AdaptiveTransferController {
+  readonly profile: TransportProfile;
+  readonly pairKind: PeerPairKind;
+  readonly profileLabel: string;
+  readonly orderedData: boolean;
+  readonly dataChannelCount: number;
   readonly baselineChunkBytes: number;
   readonly maxChunkBytes: number;
   readonly readBlockBytes: number;
   readonly writeBatchBytes: number;
   readonly minHighWatermarkBytes: number;
   readonly maxHighWatermarkBytes: number;
-  readonly dataChannelCount: number;
 
   highWatermarkBytes: number;
   lowThresholdBytes: number;
   currentChunkBytes: number;
+  burstYieldBytes: number;
   backpressurePauses = 0;
   totalBackpressureWaitMs = 0;
 
   private lastAdjustAt = 0;
   private probeState: {
     previousChunkBytes: number;
-    baselineBps: number;
+    previousHighWatermarkBytes: number;
+    baselineRecvBps: number;
     startedAt: number;
   } | null = null;
-  private stepUpLocked = false;
+  private adaptationLocked = false;
 
-  constructor(caps: DeviceCapabilities, sctpMaxMessageSize?: number) {
-    this.maxChunkBytes = resolveNegotiatedMaxPayload(
-      sctpMaxMessageSize,
-      caps.maxSafeChunkBytes
-    );
-    // Stable baseline = 64 KB (or SCTP ceiling if peer advertises < 64 KB)
-    this.baselineChunkBytes = Math.min(64 * KB - CHUNK_HEADER_BYTES, this.maxChunkBytes);
-    this.currentChunkBytes = this.baselineChunkBytes;
+  constructor(
+    caps: DeviceCapabilities,
+    sctpMaxMessageSize?: number,
+    profile: TransportProfile = "v1.3-adaptive",
+    pairKind: PeerPairKind = "non-safari"
+  ) {
+    this.profile = profile;
+    this.pairKind = pairKind;
     this.readBlockBytes = caps.recommendedReadBlockBytes;
     this.writeBatchBytes = caps.recommendedWriteBatchBytes;
-    this.minHighWatermarkBytes = caps.minHighWatermarkBytes;
-    this.maxHighWatermarkBytes = caps.maxHighWatermarkBytes;
-    this.highWatermarkBytes = caps.initialHighWatermarkBytes;
-    this.lowThresholdBytes = caps.recommendedLowThresholdBytes;
-    this.dataChannelCount = caps.dataChannelCount;
+
+    if (profile === "v1.2-fallback") {
+      this.profileLabel = "v1.2 Fallback (2x Unordered)";
+      this.orderedData = false;
+      this.dataChannelCount = caps.dataChannelCount;
+      this.maxChunkBytes = resolveNegotiatedMaxPayload(
+        sctpMaxMessageSize,
+        caps.maxSafeChunkBytes
+      );
+      this.baselineChunkBytes = Math.min(64 * KB - CHUNK_HEADER_BYTES, this.maxChunkBytes);
+      this.currentChunkBytes = this.baselineChunkBytes;
+      this.minHighWatermarkBytes = caps.minHighWatermarkBytes;
+      this.maxHighWatermarkBytes = caps.maxHighWatermarkBytes;
+      this.highWatermarkBytes = caps.initialHighWatermarkBytes;
+      this.lowThresholdBytes = caps.recommendedLowThresholdBytes;
+      this.burstYieldBytes = 256 * KB;
+      return;
+    }
+
+    // v1.3 Adaptive — Single Ordered DataChannel (zero out-of-order writes, zero excessive buffering)
+    this.orderedData = true;
+    this.dataChannelCount = 1;
+
+    if (pairKind === "safari-safari") {
+      this.profileLabel = "v1.3 Adaptive (Safari 16 KB)";
+      this.maxChunkBytes = 16 * KB - CHUNK_HEADER_BYTES;
+      this.baselineChunkBytes = 16 * KB - CHUNK_HEADER_BYTES;
+      this.currentChunkBytes = this.baselineChunkBytes;
+      this.minHighWatermarkBytes = 256 * KB;
+      this.maxHighWatermarkBytes = 256 * KB;
+      this.highWatermarkBytes = 256 * KB;
+      this.lowThresholdBytes = 128 * KB;
+      this.burstYieldBytes = 128 * KB;
+      this.adaptationLocked = true;
+    } else if (pairKind === "safari-mixed") {
+      this.profileLabel = "v1.3 Adaptive (Cross-Safari)";
+      this.maxChunkBytes = resolveNegotiatedMaxPayload(sctpMaxMessageSize, 64 * KB);
+      this.baselineChunkBytes = Math.min(16 * KB - CHUNK_HEADER_BYTES, this.maxChunkBytes);
+      this.currentChunkBytes = this.baselineChunkBytes;
+      this.minHighWatermarkBytes = 256 * KB;
+      this.maxHighWatermarkBytes = 512 * KB;
+      this.highWatermarkBytes = 256 * KB;
+      this.lowThresholdBytes = 128 * KB;
+      this.burstYieldBytes = 128 * KB;
+    } else {
+      this.profileLabel = "v1.3 Adaptive (Ordered)";
+      this.maxChunkBytes = resolveNegotiatedMaxPayload(
+        sctpMaxMessageSize,
+        caps.maxSafeChunkBytes
+      );
+      this.baselineChunkBytes = Math.min(64 * KB - CHUNK_HEADER_BYTES, this.maxChunkBytes);
+      this.currentChunkBytes = this.baselineChunkBytes;
+      this.minHighWatermarkBytes = 256 * KB;
+      this.maxHighWatermarkBytes = 2 * MB;
+      this.highWatermarkBytes = 512 * KB;
+      this.lowThresholdBytes = 256 * KB;
+      this.burstYieldBytes = 256 * KB;
+    }
   }
 
   get avgBackpressureWaitMs(): number {
@@ -170,56 +257,141 @@ export class AdaptiveTransferController {
   }
 
   /**
-   * Adjusts BDP-aligned send buffer watermark and safely probes larger chunks only when
-   * link latency is healthy and throughput improves. Never drops below 64 KB baseline
-   * unless SCTP itself forced a smaller maxMessageSize.
+   * Adapts transport parameters based on ACTUAL measured receiver wire throughput
+   * (for v1.3) or local BDP metrics (for v1.2 fallback).
    */
-  observeMetrics(realtimeBps: number, rttMs: number | null, nowMs: number): void {
-    if (nowMs - this.lastAdjustAt < 1000) return;
-
-    // 1. Dynamically align send watermark to Bandwidth-Delay Product (avoiding Wi-Fi bufferbloat)
-    if (realtimeBps > 0) {
-      // Clamp RTT used in BDP calculation to [10 ms, 45 ms] so bufferbloat doesn't self-amplify
-      const effectiveRttSec = Math.min(0.045, Math.max(0.01, (rttMs ?? 20) / 1000));
-      const bdpBytes = realtimeBps * effectiveRttSec;
-      const targetHigh = Math.min(
-        this.maxHighWatermarkBytes,
-        Math.max(this.minHighWatermarkBytes, Math.round((bdpBytes * 3) / (64 * KB)) * (64 * KB))
-      );
-      // Smoothly move watermark toward BDP target
-      this.highWatermarkBytes = Math.round(this.highWatermarkBytes * 0.6 + targetHigh * 0.4);
-      this.highWatermarkBytes = Math.min(
-        this.maxHighWatermarkBytes,
-        Math.max(this.minHighWatermarkBytes, this.highWatermarkBytes)
-      );
-      this.lowThresholdBytes = Math.max(
-        128 * KB,
-        Math.floor(this.highWatermarkBytes * 0.5)
-      );
+  observeMeasuredThroughput(
+    measuredReceiverBps: number | null,
+    localSenderBps: number,
+    rttMs: number | null,
+    nowMs: number
+  ): void {
+    if (this.profile === "v1.2-fallback") {
+      this.observeLegacyV12(localSenderBps, rttMs, nowMs);
+      return;
     }
 
-    // 2. Evaluate an active chunk step-up probe after 2 seconds
-    if (this.probeState && nowMs - this.probeState.startedAt >= 2000) {
-      if (realtimeBps < this.probeState.baselineBps * 0.9) {
-        // Throughput regressed after stepping up — revert cleanly and lock at previous size
+    // Never adapt without real measured receiver throughput (no assumptions!)
+    if (this.adaptationLocked || measuredReceiverBps === null || measuredReceiverBps <= 0) {
+      return;
+    }
+    if (nowMs - this.lastAdjustAt < 1200) return;
+
+    // 1. Evaluate active probe after 2.2s using ACTUAL receiver throughput
+    if (this.probeState && nowMs - this.probeState.startedAt >= 2200) {
+      // Require genuine >= 10% measured receiver throughput improvement to keep a larger profile
+      if (measuredReceiverBps < this.probeState.baselineRecvBps * 1.1) {
         this.currentChunkBytes = this.probeState.previousChunkBytes;
-        this.stepUpLocked = true;
+        this.highWatermarkBytes = this.probeState.previousHighWatermarkBytes;
+        this.lowThresholdBytes = Math.max(128 * KB, Math.floor(this.highWatermarkBytes * 0.5));
+        this.burstYieldBytes = Math.min(256 * KB, this.lowThresholdBytes);
+        this.adaptationLocked = true;
       }
       this.probeState = null;
       this.lastAdjustAt = nowMs;
       return;
     }
 
-    // 3. Probe next chunk tier ONLY when latency is low and throughput is strong
+    if (this.probeState) return;
+
+    // 2. Pair-specific conservative, receiver-measured transitions
+    if (this.pairKind === "safari-mixed") {
+      const tier32 = Math.min(32 * KB - CHUNK_HEADER_BYTES, this.maxChunkBytes);
+      const lowLatency = rttMs !== null && rttMs <= 20;
+      if (
+        lowLatency &&
+        measuredReceiverBps >= 2.5 * MB &&
+        this.currentChunkBytes < tier32
+      ) {
+        this.startProbe(tier32, 512 * KB, measuredReceiverBps, nowMs);
+      }
+      this.lastAdjustAt = nowMs;
+      return;
+    }
+
+    // non-safari pair: adapt down on slow/congested Wi-Fi, or cautiously probe up on fast LAN
+    const tier16 = 16 * KB - CHUNK_HEADER_BYTES;
+    const tier128 = Math.min(128 * KB - CHUNK_HEADER_BYTES, this.maxChunkBytes);
+
+    if (measuredReceiverBps < 2 * MB && this.currentChunkBytes > tier16) {
+      this.startProbe(tier16, 256 * KB, measuredReceiverBps, nowMs);
+      this.lastAdjustAt = nowMs;
+      return;
+    }
+
+    const veryFastLan = (rttMs === null || rttMs <= 15) && measuredReceiverBps >= 8 * MB;
+    if (veryFastLan && this.currentChunkBytes < tier128) {
+      this.startProbe(tier128, 1 * MB, measuredReceiverBps, nowMs);
+      this.lastAdjustAt = nowMs;
+      return;
+    }
+
+    this.lastAdjustAt = nowMs;
+  }
+
+  private startProbe(
+    nextChunkBytes: number,
+    nextHighWatermarkBytes: number,
+    baselineRecvBps: number,
+    nowMs: number
+  ): void {
+    this.probeState = {
+      previousChunkBytes: this.currentChunkBytes,
+      previousHighWatermarkBytes: this.highWatermarkBytes,
+      baselineRecvBps,
+      startedAt: nowMs,
+    };
+    this.currentChunkBytes = nextChunkBytes;
+    this.highWatermarkBytes = Math.min(
+      this.maxHighWatermarkBytes,
+      Math.max(this.minHighWatermarkBytes, nextHighWatermarkBytes)
+    );
+    this.lowThresholdBytes = Math.max(128 * KB, Math.floor(this.highWatermarkBytes * 0.5));
+    this.burstYieldBytes = Math.min(256 * KB, this.lowThresholdBytes);
+  }
+
+  private observeLegacyV12(
+    realtimeBps: number,
+    rttMs: number | null,
+    nowMs: number
+  ): void {
+    if (nowMs - this.lastAdjustAt < 1000) return;
+
+    if (realtimeBps > 0) {
+      const effectiveRttSec = Math.min(0.045, Math.max(0.01, (rttMs ?? 20) / 1000));
+      const bdpBytes = realtimeBps * effectiveRttSec;
+      const targetHigh = Math.min(
+        this.maxHighWatermarkBytes,
+        Math.max(this.minHighWatermarkBytes, Math.round((bdpBytes * 3) / (64 * KB)) * (64 * KB))
+      );
+      this.highWatermarkBytes = Math.round(this.highWatermarkBytes * 0.6 + targetHigh * 0.4);
+      this.highWatermarkBytes = Math.min(
+        this.maxHighWatermarkBytes,
+        Math.max(this.minHighWatermarkBytes, this.highWatermarkBytes)
+      );
+      this.lowThresholdBytes = Math.max(128 * KB, Math.floor(this.highWatermarkBytes * 0.5));
+    }
+
+    if (this.probeState && nowMs - this.probeState.startedAt >= 2000) {
+      if (realtimeBps < this.probeState.baselineRecvBps * 0.9) {
+        this.currentChunkBytes = this.probeState.previousChunkBytes;
+        this.adaptationLocked = true;
+      }
+      this.probeState = null;
+      this.lastAdjustAt = nowMs;
+      return;
+    }
+
     const healthyLatency = rttMs === null || rttMs <= 30;
-    if (!this.stepUpLocked && !this.probeState && healthyLatency) {
+    if (!this.adaptationLocked && !this.probeState && healthyLatency) {
       const tier128 = Math.min(128 * KB - CHUNK_HEADER_BYTES, this.maxChunkBytes);
       const tier256 = Math.min(256 * KB - CHUNK_HEADER_BYTES, this.maxChunkBytes);
 
       if (realtimeBps >= 4 * MB && this.currentChunkBytes < tier128) {
         this.probeState = {
           previousChunkBytes: this.currentChunkBytes,
-          baselineBps: realtimeBps,
+          previousHighWatermarkBytes: this.highWatermarkBytes,
+          baselineRecvBps: realtimeBps,
           startedAt: nowMs,
         };
         this.currentChunkBytes = tier128;
@@ -230,7 +402,8 @@ export class AdaptiveTransferController {
       if (realtimeBps >= 14 * MB && this.currentChunkBytes < tier256) {
         this.probeState = {
           previousChunkBytes: this.currentChunkBytes,
-          baselineBps: realtimeBps,
+          previousHighWatermarkBytes: this.highWatermarkBytes,
+          baselineRecvBps: realtimeBps,
           startedAt: nowMs,
         };
         this.currentChunkBytes = tier256;
@@ -279,11 +452,11 @@ export class SpeedTracker {
     const realtimeBps =
       windowSpanMs >= 150 ? (windowDeltaBytes * 1000) / windowSpanMs : averageBps;
 
-    // Require >= 400ms elapsed so initial local send-buffer burst does not inflate Peak speed
-    if (elapsedMs >= 400 && realtimeBps > this.peakBps) {
-      this.peakBps = realtimeBps;
-    } else if (elapsedMs >= 400 && averageBps > this.peakBps) {
-      this.peakBps = averageBps;
+    // Require >= 400ms elapsed so initial local buffer bursts don't skew peak,
+    // and ensure short completed transfers still record a truthful peak.
+    if (elapsedMs >= 400 || (expectedTotalBytes > 0 && this.totalBytes >= expectedTotalBytes)) {
+      if (realtimeBps > this.peakBps) this.peakBps = realtimeBps;
+      if (averageBps > this.peakBps) this.peakBps = averageBps;
     }
 
     const remainingBytes = Math.max(0, expectedTotalBytes - this.totalBytes);

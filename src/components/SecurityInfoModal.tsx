@@ -1,12 +1,13 @@
 "use client";
 
 import { ShieldCheck, Lock, Wifi, X, AlertTriangle, Cpu, Gauge, ChevronRight } from "lucide-react";
-import { detectDeviceCapabilities } from "@/lib/adaptive";
-import { formatBytes } from "@/lib/format";
+import type { TransportProfile } from "@/lib/types";
 
 interface SecurityInfoModalProps {
   strictLanOnly: boolean;
   onToggleStrictLan: (next: boolean) => void;
+  transportProfile: TransportProfile;
+  onSelectTransportProfile: (next: TransportProfile) => void;
   isSecureContext: boolean;
   isIOS: boolean;
   isSafari: boolean;
@@ -18,6 +19,8 @@ interface SecurityInfoModalProps {
 export function SecurityInfoModal({
   strictLanOnly,
   onToggleStrictLan,
+  transportProfile,
+  onSelectTransportProfile,
   isSecureContext,
   isIOS,
   isSafari,
@@ -25,7 +28,7 @@ export function SecurityInfoModal({
   onOpenBenchmark,
   onClose,
 }: SecurityInfoModalProps) {
-  const caps = detectDeviceCapabilities(isIOS, isSafari);
+  const isWebKit = isIOS || isSafari;
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 sm:items-center sm:px-4"
@@ -78,17 +81,51 @@ export function SecurityInfoModal({
             </div>
           </div>
 
-          <div className="flex items-start gap-3 rounded-[16px] border border-[#1F242D] bg-[#141922] p-3.5">
-            <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[#2E95FF]" aria-hidden="true" />
-            <div>
-              <p className="font-medium text-[#F5F7FA]">Adaptive transfer engine</p>
-              <p className="tabular-nums mt-0.5">
-                {caps.dataChannelCount} unordered data channels,{" "}
-                {caps.supportsWebWorker ? "Web Worker SHA-256" : "Main-thread SHA-256"},{" "}
-                {caps.supportsOpfs ? "random-access OPFS" : "Memory fallback"},{" "}
-                BDP buffer {formatBytes(caps.initialHighWatermarkBytes)}–
-                {formatBytes(caps.maxHighWatermarkBytes)}.
-              </p>
+          <div className="rounded-[16px] border border-[#1F242D] bg-[#141922] p-3.5">
+            <div className="flex items-start gap-3">
+              <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[#2E95FF]" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium text-[#F5F7FA]">Transport profile</p>
+                <p className="mt-0.5 text-[12px]">
+                  {transportProfile === "v1.3-adaptive"
+                    ? isWebKit
+                      ? "Single ordered channel, 16 KB chunks, 256 KB buffer, and sequential OPFS writes (benchmark-tuned for Safari)."
+                      : "Single ordered channel adapting from measured receiver throughput (zero out-of-order OPFS flushes)."
+                    : "Legacy v1.2 dual unordered channels with BDP buffering (fallback mode)."}
+                </p>
+              </div>
+            </div>
+            <div
+              className="mt-3 grid grid-cols-2 gap-1.5 rounded-full border border-[#1F242D] bg-[#0E1117] p-1"
+              role="radiogroup"
+              aria-label="Transport profile"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={transportProfile === "v1.3-adaptive"}
+                onClick={() => onSelectTransportProfile("v1.3-adaptive")}
+                className={`min-h-[38px] cursor-pointer rounded-full px-3 text-[12px] font-semibold transition-colors duration-150 ${
+                  transportProfile === "v1.3-adaptive"
+                    ? "bg-[#0066E6] text-white"
+                    : "text-[#8E97A4] hover:text-[#F5F7FA]"
+                }`}
+              >
+                v1.3 Adaptive
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={transportProfile === "v1.2-fallback"}
+                onClick={() => onSelectTransportProfile("v1.2-fallback")}
+                className={`min-h-[38px] cursor-pointer rounded-full px-3 text-[12px] font-semibold transition-colors duration-150 ${
+                  transportProfile === "v1.2-fallback"
+                    ? "bg-[#1E2532] text-[#F5F7FA]"
+                    : "text-[#8E97A4] hover:text-[#F5F7FA]"
+                }`}
+              >
+                v1.2 Fallback
+              </button>
             </div>
           </div>
 

@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import {
   AdaptiveTransferController,
   CHUNK_HEADER_BYTES,
+  classifyPeerPair,
   decodeChunkFrame,
   detectDeviceCapabilities,
   encodeChunkFrame,
@@ -94,24 +95,97 @@ describe("Device & formatting helpers", () => {
   });
 });
 
-describe("v1.2 Dual-plane adaptive transfer engine & speed telemetry", () => {
-  it("selects BDP-aligned mobile watermarks without 4 MB Wi-Fi bufferbloat", () => {
-    const ios = detectDeviceCapabilities(true, true);
-    const desktop = detectDeviceCapabilities(false, false);
-
-    expect(ios.initialHighWatermarkBytes).toBe(512 * 1024);
-    expect(ios.maxHighWatermarkBytes).toBe(2 * 1024 * 1024);
-    expect(ios.maxSafeChunkBytes).toBe(128 * 1024);
-    expect(ios.dataChannelCount).toBe(2);
-
-    expect(desktop.initialHighWatermarkBytes).toBe(1 * 1024 * 1024);
-    expect(desktop.maxHighWatermarkBytes).toBe(4 * 1024 * 1024);
-    expect(desktop.maxSafeChunkBytes).toBe(256 * 1024);
+describe("v1.3 Benchmark-driven adaptive engine & v1.2 fallback", () => {
+  it("classifies Safari/WebKit peer pairs accurately across iOS and desktop", () => {
+    expect(classifyPeerPair(true, { os: "iPhone", browser: "Safari" })).toBe("safari-safari");
+    expect(classifyPeerPair(true, { os: "iPhone", browser: "Chrome" })).toBe("safari-safari");
+    expect(classifyPeerPair(true, { os: "Mac", browser: "Chrome" })).toBe("safari-mixed");
+    expect(classifyPeerPair(false, { os: "iPhone", browser: "Safari" })).toBe("safari-mixed");
+    expect(classifyPeerPair(false, { os: "Mac", browser: "Chrome" })).toBe("non-safari");
   });
 
-  it("encodes and decodes 12-byte unordered chunk frames losslessly (including >4 GB offsets)", () => {
+  it("prioritizes 1x ordered, 16 KB chunks, and 256 KB buffer for Safari-to-Safari", () => {
+    const ios = detectDeviceCapabilities(true, true);
+    const ctrl = new AdaptiveTransferController(ios, 262_144, "v1.3-adaptive", "safari-safari");
+
+    expect(ctrl.orderedData).toBe(true);
+    expect(ctrl.dataChannelCount).toBe(1);
+    expect(ctrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(16 * 1024);
+    expect(ctrl.highWatermarkBytes).toBe(256 * 1024);
+    expect(ctrl.lowThresholdBytes).toBe(128 * 1024);
+
+    // Must remain conservatively locked at 16 KB / 256 KB regardless of transient bursts
+    ctrl.observeMeasuredThroughput(5 * 1024 * 1024, 5 * 1024 * 1024, 10, 2000);
+    expect(ctrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(16 * 1024);
+    expect(ctrl.highWatermarkBytes).toBe(256 * 1024);
+  });
+
+  it("adapts Safari-mixed pairs strictly from measured receiver throughput with rollback", () => {
+    const desktop = detectDeviceCapabilities(false, false);
+    const ctrl = new AdaptiveTransferController(desktop, 262_144, "v1.3-adaptive", "safari-mixed");
+
+    expect(ctrl.orderedData).toBe(true);
+    expect(ctrl.dataChannelCount).toBe(1);
+    expect(ctrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(16 * 1024);
+    expect(ctrl.highWatermarkBytes).toBe(256 * 1024);
+
+    // Without measured receiver telemetry, never assumes or steps up
+    ctrl.observeMeasuredThroughput(null, 20 * 1024 * 1024, 5, 1500);
+    expect(ctrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(16 * 1024);
+
+    // At measured receiver 1.6 MB/s (real iPhone<->Mac baseline), stays at 16 KB / 256 KB
+    ctrl.observeMeasuredThroughput(1.6 * 1024 * 1024, 1.6 * 1024 * 1024, 15, 3000);
+    expect(ctrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(16 * 1024);
+
+    // Only probes 32 KB / 512 KB if measured receiver >= 2.5 MB/s and RTT <= 20 ms
+    ctrl.observeMeasuredThroughput(3.0 * 1024 * 1024, 3.0 * 1024 * 1024, 12, 4500);
+    expect(ctrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(32 * 1024);
+    expect(ctrl.highWatermarkBytes).toBe(512 * 1024);
+
+    // If measured receiver throughput fails to improve by >= 10%, reverts to 16 KB / 256 KB and locks
+    ctrl.observeMeasuredThroughput(3.1 * 1024 * 1024, 3.1 * 1024 * 1024, 12, 7000);
+    expect(ctrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(16 * 1024);
+    expect(ctrl.highWatermarkBytes).toBe(256 * 1024);
+  });
+
+  it("adapts non-Safari pairs down on slow links and up on fast links using receiver throughput", () => {
+    const desktop = detectDeviceCapabilities(false, false);
+
+    // Slow Wi-Fi link (< 2 MB/s measured at receiver) steps down from 64 KB -> 16 KB / 256 KB
+    const slowCtrl = new AdaptiveTransferController(desktop, 262_144, "v1.3-adaptive", "non-safari");
+    expect(slowCtrl.orderedData).toBe(true);
+    expect(slowCtrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(64 * 1024);
+    slowCtrl.observeMeasuredThroughput(1.2 * 1024 * 1024, 1.2 * 1024 * 1024, 25, 2000);
+    expect(slowCtrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(16 * 1024);
+    expect(slowCtrl.highWatermarkBytes).toBe(256 * 1024);
+
+    // Fast LAN link (>= 8 MB/s, RTT <= 15 ms) probes up to 128 KB / 1 MB
+    const fastCtrl = new AdaptiveTransferController(desktop, 262_144, "v1.3-adaptive", "non-safari");
+    fastCtrl.observeMeasuredThroughput(15 * 1024 * 1024, 15 * 1024 * 1024, 4, 2000);
+    expect(fastCtrl.currentChunkBytes + CHUNK_HEADER_BYTES).toBe(128 * 1024);
+    expect(fastCtrl.highWatermarkBytes).toBe(1 * 1024 * 1024);
+  });
+
+  it("preserves exact v1.2 fallback profile (2x unordered, 64 KB baseline, no 16 KB spiral)", () => {
+    const ios = detectDeviceCapabilities(true, true);
+    const ctrl = new AdaptiveTransferController(ios, 262_144, "v1.2-fallback", "safari-safari");
+    const baseline = 64 * 1024 - CHUNK_HEADER_BYTES;
+
+    expect(ctrl.orderedData).toBe(false);
+    expect(ctrl.dataChannelCount).toBe(2);
+    expect(ctrl.currentChunkBytes).toBe(baseline);
+    expect(ctrl.highWatermarkBytes).toBe(512 * 1024);
+
+    ctrl.recordBackpressureWait(2000);
+    ctrl.recordBackpressureWait(2000);
+    expect(ctrl.backpressurePauses).toBe(2);
+    expect(ctrl.avgBackpressureWaitMs).toBe(2000);
+    expect(ctrl.currentChunkBytes).toBe(baseline);
+  });
+
+  it("encodes and decodes 12-byte chunk frames losslessly (including >4 GB offsets)", () => {
     const payload = new Uint8Array([1, 2, 3, 4, 255, 128, 0, 42]);
-    const bigOffset = 5 * 1024 * 1024 * 1024 + 12345; // > 4 GB offset
+    const bigOffset = 5 * 1024 * 1024 * 1024 + 12345;
     const frame = encodeChunkFrame(3, bigOffset, payload);
     expect(frame.byteLength).toBe(CHUNK_HEADER_BYTES + payload.byteLength);
 
@@ -134,46 +208,11 @@ describe("v1.2 Dual-plane adaptive transfer engine & speed telemetry", () => {
     );
   });
 
-  it("NEVER falls into a 16 KB death-spiral during long backpressure waits", () => {
-    const ios = detectDeviceCapabilities(true, true);
-    const ctrl = new AdaptiveTransferController(ios, 262_144);
-    const baseline = 64 * 1024 - CHUNK_HEADER_BYTES;
-    expect(ctrl.currentChunkBytes).toBe(baseline);
+  it("tracks real-time, average, and peak transfer speeds accurately (including fast <400ms transfers)", () => {
+    const fastTracker = new SpeedTracker(0, 500);
+    const fastDone = fastTracker.record(1 * 1024 * 1024, 100, 1 * 1024 * 1024);
+    expect(fastDone.peakBps).toBeGreaterThan(0);
 
-    // Simulate repeated 2000ms buffer drains (the exact v1.1 regression condition)
-    ctrl.recordBackpressureWait(2000);
-    ctrl.recordBackpressureWait(2000);
-    ctrl.recordBackpressureWait(2000);
-    expect(ctrl.backpressurePauses).toBe(3);
-    expect(ctrl.avgBackpressureWaitMs).toBe(2000);
-    // Must stay at optimal 64 KB baseline instead of collapsing to 16 KB!
-    expect(ctrl.currentChunkBytes).toBe(baseline);
-  });
-
-  it("probes 128 KB under low-RTT high throughput and rolls back cleanly if throughput drops", () => {
-    const ios = detectDeviceCapabilities(true, true);
-    const ctrl = new AdaptiveTransferController(ios, 262_144);
-    const baseline64 = 64 * 1024 - CHUNK_HEADER_BYTES;
-    const tier128 = 128 * 1024 - CHUNK_HEADER_BYTES;
-
-    // Under high RTT (46 ms) or low throughput, stays stably at 64 KB
-    ctrl.observeMetrics(1 * 1024 * 1024, 46, 1500);
-    expect(ctrl.currentChunkBytes).toBe(baseline64);
-
-    // Under healthy low RTT (12 ms) and >= 4 MB/s, probes 128 KB
-    ctrl.observeMetrics(6 * 1024 * 1024, 12, 3000);
-    expect(ctrl.currentChunkBytes).toBe(tier128);
-
-    // If throughput drops > 10% after 2s probe, rolls back to 64 KB and locks
-    ctrl.observeMetrics(4.5 * 1024 * 1024, 12, 5500);
-    expect(ctrl.currentChunkBytes).toBe(baseline64);
-
-    // Does not oscillate back up after locking
-    ctrl.observeMetrics(8 * 1024 * 1024, 10, 7500);
-    expect(ctrl.currentChunkBytes).toBe(baseline64);
-  });
-
-  it("tracks real-time, average, and peak transfer speeds accurately", () => {
     const tracker = new SpeedTracker(0, 500);
     const s1 = tracker.record(2 * 1024 * 1024, 500, 10 * 1024 * 1024);
     expect(Math.round(s1.averageBps / (1024 * 1024))).toBe(4);

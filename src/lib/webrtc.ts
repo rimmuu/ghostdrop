@@ -1,11 +1,13 @@
 import {
   AdaptiveTransferController,
   CHUNK_HEADER_BYTES,
+  classifyPeerPair,
   decodeChunkFrame,
   detectDeviceCapabilities,
   encodeChunkFrame,
   SpeedTracker,
   type DeviceCapabilities,
+  type PeerPairKind,
 } from "./adaptive";
 import { deriveSafetyCode } from "./sha256";
 import { BatchedFileReceiver, SenderHashSession } from "./storage";
@@ -18,6 +20,7 @@ import type {
   LanTrustStatus,
   PeerDevice,
   TransferDiagnostics,
+  TransportProfile,
 } from "./types";
 
 // Zero-cost STUN-only ICE config — NEVER uses paid TURN relays.
@@ -31,13 +34,12 @@ const HOST_ONLY_ICE_SERVERS: RTCIceServer[] = [];
 
 const CONTROL_CHANNEL_LABEL = "ghostdrop-control";
 const DATA_CHANNEL_PREFIX = "ghostdrop-data-";
+const ORDERED_DATA_CHANNEL_LABEL = "ghostdrop-data-ord";
 
 const LAN_PROBE_TIMEOUT_MS = 5_500;
 const CONNECT_TIMEOUT_MS = 16_000;
 const PROGRESS_EMIT_INTERVAL_MS = 200;
 const DIAGNOSTICS_REFRESH_MS = 1_000;
-// Yield to browser IPC/network thread once per 256 KB burst via MessageChannel (< 0.1 ms, avoids Safari stale bufferedAmount)
-const SENDER_BURST_YIELD_BYTES = 256 * 1024;
 
 type SendSignalFn = (msg: ClientSignalMessage) => boolean;
 
@@ -48,6 +50,8 @@ type ControlMessage =
       files: FileManifestItem[];
       totalBytes: number;
       maxChunkBytes?: number;
+      transportProfile?: TransportProfile;
+      profileLabel?: string;
     }
   | { type: "accept"; transferId: string; maxChunkBytes?: number }
   | { type: "decline"; transferId: string }
@@ -67,6 +71,12 @@ type ControlMessage =
       chunkBytes: number;
       highWatermarkBytes: number;
       backpressurePauses: number;
+    }
+  | {
+      type: "recv-telemetry";
+      receiverWireBps: number;
+      receiverAvgBps: number;
+      bytesReceived: number;
     }
   | { type: "transfer-complete"; transferId: string };
 
@@ -239,8 +249,11 @@ interface ActiveTransferSession {
   remoteSet: boolean;
   cancelled: boolean;
   caps: DeviceCapabilities;
+  profile: TransportProfile;
+  pairKind: PeerPairKind;
   adaptive: AdaptiveTransferController;
   speedTracker: SpeedTracker | null;
+  lastMeasuredReceiverBps: number | null;
   diagnostics: TransferDiagnostics;
   lastEmitAt: number;
   lastDiagnosticsAt: number;
@@ -279,6 +292,7 @@ export interface WebRtcManagerCallbacks {
   getPeer: (peerId: string) => PeerDevice | undefined;
   isSafari: () => boolean;
   isIOS: () => boolean;
+  getTransportProfile: () => TransportProfile;
   onLanStatusUpdate: (peerId: string, status: LanTrustStatus, rttMs?: number) => void;
   onIncomingOffer: (offer: IncomingTransferOffer | null) => void;
   onTransferUpdate: (transfer: ActiveTransfer | null) => void;
@@ -617,7 +631,12 @@ export class GhostDropWebRtcManager {
     }
 
     const caps = detectDeviceCapabilities(this.callbacks.isIOS(), this.callbacks.isSafari());
-    const adaptive = new AdaptiveTransferController(caps);
+    const profile = this.callbacks.getTransportProfile();
+    const pairKind = classifyPeerPair(
+      this.callbacks.isIOS() || this.callbacks.isSafari(),
+      peer
+    );
+    const adaptive = new AdaptiveTransferController(caps, undefined, profile, pairKind);
     const senderHasher = new SenderHashSession();
 
     const pc = new RTCPeerConnection({ iceServers: DIRECT_ICE_SERVERS });
@@ -625,30 +644,39 @@ export class GhostDropWebRtcManager {
     // Plane 1: Dedicated ordered control channel (never blocked behind file chunks)
     const controlDc = pc.createDataChannel(CONTROL_CHANNEL_LABEL, { ordered: true });
 
-    // Plane 2: Parallel reliable unordered data channels (eliminates Wi-Fi HoL blocking!)
+    // Plane 2: Benchmark-driven single ordered channel (v1.3) OR 2 unordered channels (v1.2 fallback)
     const dataDcs: RTCDataChannel[] = [];
     const perChannelLow = Math.max(
       64 * 1024,
-      Math.floor(adaptive.lowThresholdBytes / caps.dataChannelCount)
+      Math.floor(adaptive.lowThresholdBytes / adaptive.dataChannelCount)
     );
-    for (let idx = 0; idx < caps.dataChannelCount; idx++) {
-      const dataDc = pc.createDataChannel(`${DATA_CHANNEL_PREFIX}${idx}`, {
-        ordered: false,
-      });
-      dataDc.binaryType = "arraybuffer";
-      dataDc.bufferedAmountLowThreshold = perChannelLow;
-      dataDcs.push(dataDc);
+    if (adaptive.orderedData) {
+      const ordDc = pc.createDataChannel(ORDERED_DATA_CHANNEL_LABEL, { ordered: true });
+      ordDc.binaryType = "arraybuffer";
+      ordDc.bufferedAmountLowThreshold = perChannelLow;
+      dataDcs.push(ordDc);
+    } else {
+      for (let idx = 0; idx < adaptive.dataChannelCount; idx++) {
+        const dataDc = pc.createDataChannel(`${DATA_CHANNEL_PREFIX}${idx}`, {
+          ordered: false,
+        });
+        dataDc.binaryType = "arraybuffer";
+        dataDc.bufferedAmountLowThreshold = perChannelLow;
+        dataDcs.push(dataDc);
+      }
     }
 
     const initialDiagnostics: TransferDiagnostics = {
+      transportProfile: profile,
+      profileLabel: adaptive.profileLabel,
       icePath: "Negotiating",
       localCandidateType: "unknown",
       remoteCandidateType: "unknown",
       protocol: "UDP",
       rttMs: peer.lanRttMs ?? null,
       sctpMaxMessageBytes: null,
-      dataChannelCount: caps.dataChannelCount,
-      unorderedData: true,
+      dataChannelCount: adaptive.dataChannelCount,
+      unorderedData: !adaptive.orderedData,
       activeChunkBytes: adaptive.currentChunkBytes + CHUNK_HEADER_BYTES,
       highWatermarkBytes: adaptive.highWatermarkBytes,
       backpressurePauses: 0,
@@ -673,8 +701,11 @@ export class GhostDropWebRtcManager {
       remoteSet: false,
       cancelled: false,
       caps,
+      profile,
+      pairKind,
       adaptive,
       speedTracker: null,
+      lastMeasuredReceiverBps: null,
       diagnostics: initialDiagnostics,
       lastEmitAt: 0,
       lastDiagnosticsAt: 0,
@@ -745,7 +776,12 @@ export class GhostDropWebRtcManager {
       this.clearConnectTimer(session);
 
       const negotiatedMax = pc.sctp?.maxMessageSize;
-      session.adaptive = new AdaptiveTransferController(caps, negotiatedMax);
+      session.adaptive = new AdaptiveTransferController(
+        caps,
+        negotiatedMax,
+        session.profile,
+        session.pairKind
+      );
       this.applyLowThresholds(session);
 
       void this.refreshConnectionDiagnostics(session).then(() => {
@@ -762,6 +798,8 @@ export class GhostDropWebRtcManager {
           files: manifest,
           totalBytes,
           maxChunkBytes: session.adaptive.maxChunkBytes + CHUNK_HEADER_BYTES,
+          transportProfile: session.profile,
+          profileLabel: session.adaptive.profileLabel,
         });
       });
     };
@@ -877,7 +915,12 @@ export class GhostDropWebRtcManager {
       }
 
       const caps = detectDeviceCapabilities(this.callbacks.isIOS(), this.callbacks.isSafari());
-      const adaptive = new AdaptiveTransferController(caps);
+      const profile = this.callbacks.getTransportProfile();
+      const pairKind = classifyPeerPair(
+        this.callbacks.isIOS() || this.callbacks.isSafari(),
+        peer
+      );
+      const adaptive = new AdaptiveTransferController(caps, undefined, profile, pairKind);
       const receiver = new BatchedFileReceiver(
         adaptive.writeBatchBytes,
         this.callbacks.isSafari()
@@ -885,6 +928,8 @@ export class GhostDropWebRtcManager {
       const pc = new RTCPeerConnection({ iceServers: DIRECT_ICE_SERVERS });
 
       const initialDiagnostics: TransferDiagnostics = {
+        transportProfile: profile,
+        profileLabel: adaptive.profileLabel,
         icePath: "Negotiating",
         localCandidateType: "unknown",
         remoteCandidateType: "unknown",
@@ -892,7 +937,7 @@ export class GhostDropWebRtcManager {
         rttMs: peer.lanRttMs ?? null,
         sctpMaxMessageBytes: null,
         dataChannelCount: 0,
-        unorderedData: true,
+        unorderedData: !adaptive.orderedData,
         activeChunkBytes: adaptive.currentChunkBytes + CHUNK_HEADER_BYTES,
         highWatermarkBytes: adaptive.highWatermarkBytes,
         backpressurePauses: 0,
@@ -917,8 +962,11 @@ export class GhostDropWebRtcManager {
         remoteSet: false,
         cancelled: false,
         caps,
+        profile,
+        pairKind,
         adaptive,
         speedTracker: null,
+        lastMeasuredReceiverBps: null,
         diagnostics: initialDiagnostics,
         lastEmitAt: 0,
         lastDiagnosticsAt: 0,
@@ -948,7 +996,12 @@ export class GhostDropWebRtcManager {
         dc.binaryType = "arraybuffer";
 
         const negotiatedMax = pc.sctp?.maxMessageSize;
-        session.adaptive = new AdaptiveTransferController(caps, negotiatedMax);
+        session.adaptive = new AdaptiveTransferController(
+          caps,
+          negotiatedMax,
+          session.profile,
+          session.pairKind
+        );
 
         if (dc.label === CONTROL_CHANNEL_LABEL || dc.label === "ghostdrop-transfer") {
           session.controlDc = dc;
@@ -1173,11 +1226,21 @@ export class GhostDropWebRtcManager {
         const clampedMax = Math.min(session.caps.maxSafeChunkBytes, msg.maxChunkBytes);
         session.adaptive = new AdaptiveTransferController(
           { ...session.caps, maxSafeChunkBytes: clampedMax },
-          session.pc.sctp?.maxMessageSize
+          session.pc.sctp?.maxMessageSize,
+          session.profile,
+          session.pairKind
         );
         this.applyLowThresholds(session);
       }
       void this.streamAllFiles(session, manifest);
+      return;
+    }
+
+    if (msg.type === "recv-telemetry") {
+      if (Number.isFinite(msg.receiverWireBps) && msg.receiverWireBps > 0) {
+        session.lastMeasuredReceiverBps = msg.receiverWireBps;
+        session.diagnostics.receiverMeasuredBps = msg.receiverWireBps;
+      }
       return;
     }
 
@@ -1304,7 +1367,7 @@ export class GhostDropWebRtcManager {
               if (session.cancelled || controlDc.readyState !== "open") return;
               session.adaptive.recordBackpressureWait(performance.now() - pauseStart);
               burstBytesSinceYield = 0;
-            } else if (burstBytesSinceYield >= SENDER_BURST_YIELD_BYTES) {
+            } else if (burstBytesSinceYield >= session.adaptive.burstYieldBytes) {
               // Yield briefly (< 0.1 ms) via MessageChannel so Safari/WebKit flushes SCTP packets
               // and refreshes dc.bufferedAmount without blocking the main thread
               burstBytesSinceYield = 0;
@@ -1471,6 +1534,12 @@ export class GhostDropWebRtcManager {
       if (!Array.isArray(msg.files) || msg.files.length === 0) return;
       session.manifest = msg.files;
       session.totalBytes = msg.totalBytes;
+      if (msg.transportProfile) {
+        session.diagnostics.transportProfile = msg.transportProfile;
+      }
+      if (msg.profileLabel) {
+        session.diagnostics.profileLabel = msg.profileLabel;
+      }
 
       void this.refreshConnectionDiagnostics(session).then(() => {
         if (this.transfer !== session || session.cancelled) return;
@@ -1826,7 +1895,8 @@ export class GhostDropWebRtcManager {
 
     if (session.direction === "sending") {
       const prevLow = session.adaptive.lowThresholdBytes;
-      session.adaptive.observeMetrics(
+      session.adaptive.observeMeasuredThroughput(
+        session.lastMeasuredReceiverBps,
         speed.realtimeBps,
         session.diagnostics.rttMs,
         now
@@ -1841,6 +1911,13 @@ export class GhostDropWebRtcManager {
       void this.refreshConnectionDiagnostics(session);
       if (session.direction === "sending") {
         this.sendSenderTelemetry(session);
+      } else if (session.controlDc && session.controlDc.readyState === "open") {
+        this.sendControl(session.controlDc, {
+          type: "recv-telemetry",
+          receiverWireBps: speed.realtimeBps,
+          receiverAvgBps: speed.averageBps,
+          bytesReceived: session.bytesTransferred,
+        });
       }
     }
 

@@ -22,6 +22,7 @@ export function GhostDropShell() {
     verifiedCount,
     hiddenUnverifiedCount,
     strictLanOnly,
+    transportProfile,
     incomingOffer,
     activeTransfer,
     incomingBenchmarkOffer,
@@ -29,6 +30,7 @@ export function GhostDropShell() {
     canInstallPwa,
     renameDevice,
     toggleStrictLan,
+    setTransportProfile,
     sendFiles,
     acceptOffer,
     declineOffer,
@@ -161,6 +163,8 @@ export function GhostDropShell() {
         <SecurityInfoModal
           strictLanOnly={strictLanOnly}
           onToggleStrictLan={toggleStrictLan}
+          transportProfile={transportProfile}
+          onSelectTransportProfile={setTransportProfile}
           isSecureContext={profile.isSecureContext}
           isIOS={profile.isIOS}
           isSafari={profile.isSafari}

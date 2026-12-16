@@ -2,6 +2,8 @@ export type DeviceFormFactor = "phone" | "tablet" | "laptop" | "desktop";
 
 export type LanTrustStatus = "verifying" | "verified" | "unverified";
 
+export type TransportProfile = "v1.3-adaptive" | "v1.2-fallback";
+
 export interface PeerDevice {
   id: string;
   name: string;
@@ -46,6 +48,8 @@ export type TransferStatus =
 export type StorageEngineMode = "opfs-sync" | "opfs-writable" | "memory";
 
 export interface TransferDiagnostics {
+  transportProfile: TransportProfile;
+  profileLabel: string;
   icePath: string;
   localCandidateType: string;
   remoteCandidateType: string;
@@ -63,6 +67,8 @@ export interface TransferDiagnostics {
   receiverQueueDepth: number;
   receiverPeakQueueDepth: number;
   outOfOrderChunks: number;
+  // Live receiver wire throughput reported back to sender for adaptation
+  receiverMeasuredBps?: number;
   // Optional live sender metrics mirrored to receiver over control channel
   senderChunkBytes?: number;
   senderHighWatermarkBytes?: number;

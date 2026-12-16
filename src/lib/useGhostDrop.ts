@@ -21,6 +21,7 @@ import type {
   LanTrustStatus,
   PeerDevice,
   SignalingState,
+  TransportProfile,
 } from "./types";
 
 interface BeforeInstallPromptEvent extends Event {
@@ -29,6 +30,7 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 const STRICT_LAN_STORAGE_KEY = "ghostdrop.strictLanOnly.v1";
+const TRANSPORT_PROFILE_STORAGE_KEY = "ghostdrop.transportProfile.v1";
 
 export function useGhostDrop() {
   const [profile, setProfile] = useState<LocalDeviceProfile>(() => ({
@@ -43,6 +45,8 @@ export function useGhostDrop() {
   const [signalingState, setSignalingState] = useState<SignalingState>("connecting");
   const [allPeers, setAllPeers] = useState<PeerDevice[]>([]);
   const [strictLanOnly, setStrictLanOnly] = useState(true);
+  const [transportProfile, setTransportProfileState] =
+    useState<TransportProfile>("v1.3-adaptive");
   const [incomingOffer, setIncomingOffer] = useState<IncomingTransferOffer | null>(null);
   const [activeTransfer, setActiveTransfer] = useState<ActiveTransfer | null>(null);
   const [incomingBenchmarkOffer, setIncomingBenchmarkOffer] =
@@ -57,6 +61,7 @@ export function useGhostDrop() {
   const peersRef = useRef<PeerDevice[]>([]);
   const profileRef = useRef<LocalDeviceProfile>(profile);
   const strictLanRef = useRef<boolean>(strictLanOnly);
+  const transportProfileRef = useRef<TransportProfile>(transportProfile);
   const signalingRef = useRef<SignalingClient | null>(null);
   const rtcRef = useRef<GhostDropWebRtcManager | null>(null);
   const benchRef = useRef<PeerBenchmarkController | null>(null);
@@ -64,6 +69,7 @@ export function useGhostDrop() {
   peersRef.current = allPeers;
   profileRef.current = profile;
   strictLanRef.current = strictLanOnly;
+  transportProfileRef.current = transportProfile;
 
   // Initialize local device profile, strict-LAN preference, PWA service worker, and install prompt
   useEffect(() => {
@@ -76,6 +82,11 @@ export function useGhostDrop() {
       if (savedStrict === "false") {
         setStrictLanOnly(false);
         strictLanRef.current = false;
+      }
+      const savedProfile = window.localStorage.getItem(TRANSPORT_PROFILE_STORAGE_KEY);
+      if (savedProfile === "v1.2-fallback" || savedProfile === "v1.3-adaptive") {
+        setTransportProfileState(savedProfile);
+        transportProfileRef.current = savedProfile;
       }
     } catch {
       // Ignore storage access errors
@@ -106,6 +117,7 @@ export function useGhostDrop() {
       getPeer: (peerId) => peersRef.current.find((p) => p.id === peerId),
       isSafari: () => profileRef.current.isSafari,
       isIOS: () => profileRef.current.isIOS,
+      getTransportProfile: () => transportProfileRef.current,
       onLanStatusUpdate: (peerId: string, status: LanTrustStatus, rttMs?: number) => {
         setAllPeers((prev) =>
           prev.map((p) =>
@@ -282,6 +294,16 @@ export function useGhostDrop() {
     }
   }, []);
 
+  const setTransportProfile = useCallback((next: TransportProfile) => {
+    setTransportProfileState(next);
+    transportProfileRef.current = next;
+    try {
+      window.localStorage.setItem(TRANSPORT_PROFILE_STORAGE_KEY, next);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
   const sendFiles = useCallback(async (peer: PeerDevice, files: File[]) => {
     if (!rtcRef.current) return;
     await rtcRef.current.sendFilesToPeer(peer, files);
@@ -355,6 +377,7 @@ export function useGhostDrop() {
     verifiedCount,
     hiddenUnverifiedCount,
     strictLanOnly,
+    transportProfile,
     incomingOffer,
     activeTransfer,
     incomingBenchmarkOffer,
@@ -362,6 +385,7 @@ export function useGhostDrop() {
     canInstallPwa: installPrompt !== null,
     renameDevice,
     toggleStrictLan,
+    setTransportProfile,
     sendFiles,
     acceptOffer,
     declineOffer,

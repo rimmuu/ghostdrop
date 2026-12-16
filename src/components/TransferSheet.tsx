@@ -253,6 +253,15 @@ export function TransferSheet({
 
             {showDiagnostics && (
               <dl className="tabular-nums mt-2 grid grid-cols-2 gap-x-4 gap-y-2 rounded-[14px] border border-[#1F242D] bg-[#141922] p-3 text-[11.5px]">
+                <div className="col-span-2">
+                  <dt className="text-[#757F8E]">Transport profile</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                    {diag.profileLabel}
+                    {transfer.direction === "sending" && diag.receiverMeasuredBps
+                      ? ` (peer recv ${formatSpeed(diag.receiverMeasuredBps)})`
+                      : ""}
+                  </dd>
+                </div>
                 <div>
                   <dt className="text-[#757F8E]">ICE path</dt>
                   <dd className="mt-0.5 font-medium text-[#F5F7FA]">{diag.icePath}</dd>
