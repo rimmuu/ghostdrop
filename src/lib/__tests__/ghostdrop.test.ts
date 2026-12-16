@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import crypto from "node:crypto";
 import {
   AdaptiveTransferController,
+  CHUNK_HEADER_BYTES,
+  decodeChunkFrame,
   detectDeviceCapabilities,
-  resolveNegotiatedMaxChunk,
+  encodeChunkFrame,
+  resolveNegotiatedMaxPayload,
   SpeedTracker,
 } from "../adaptive";
 import { deriveSafetyCode, sha256HexSync, StreamingSha256 } from "../sha256";
@@ -86,43 +89,83 @@ describe("Device & formatting helpers", () => {
   });
 });
 
-describe("v1.1 Adaptive transfer engine & speed telemetry", () => {
-  it("selects conservative iOS memory bounds and larger desktop windows", () => {
+describe("v1.2 Dual-plane adaptive transfer engine & speed telemetry", () => {
+  it("selects BDP-aligned mobile watermarks without 4 MB Wi-Fi bufferbloat", () => {
     const ios = detectDeviceCapabilities(true, true);
     const desktop = detectDeviceCapabilities(false, false);
 
-    expect(ios.recommendedReadBlockBytes).toBe(2 * 1024 * 1024);
-    expect(ios.recommendedWriteBatchBytes).toBe(2 * 1024 * 1024);
-    expect(ios.recommendedHighWatermarkBytes).toBe(4 * 1024 * 1024);
+    expect(ios.initialHighWatermarkBytes).toBe(512 * 1024);
+    expect(ios.maxHighWatermarkBytes).toBe(2 * 1024 * 1024);
     expect(ios.maxSafeChunkBytes).toBe(128 * 1024);
+    expect(ios.dataChannelCount).toBe(2);
 
-    expect(desktop.recommendedReadBlockBytes).toBe(4 * 1024 * 1024);
-    expect(desktop.recommendedHighWatermarkBytes).toBe(8 * 1024 * 1024);
+    expect(desktop.initialHighWatermarkBytes).toBe(1 * 1024 * 1024);
+    expect(desktop.maxHighWatermarkBytes).toBe(4 * 1024 * 1024);
     expect(desktop.maxSafeChunkBytes).toBe(256 * 1024);
   });
 
-  it("clamps negotiated chunk size safely below SCTP maxMessageSize", () => {
-    expect(resolveNegotiatedMaxChunk(262_144, 256 * 1024)).toBe(128 * 1024);
-    expect(resolveNegotiatedMaxChunk(270_000, 256 * 1024)).toBe(256 * 1024);
-    expect(resolveNegotiatedMaxChunk(65_536, 256 * 1024)).toBe(32 * 1024);
-    expect(resolveNegotiatedMaxChunk(undefined, 128 * 1024)).toBe(64 * 1024);
+  it("encodes and decodes 12-byte unordered chunk frames losslessly (including >4 GB offsets)", () => {
+    const payload = new Uint8Array([1, 2, 3, 4, 255, 128, 0, 42]);
+    const bigOffset = 5 * 1024 * 1024 * 1024 + 12345; // > 4 GB offset
+    const frame = encodeChunkFrame(3, bigOffset, payload);
+    expect(frame.byteLength).toBe(CHUNK_HEADER_BYTES + payload.byteLength);
+
+    const decoded = decodeChunkFrame(frame);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.fileIndex).toBe(3);
+    expect(decoded!.byteOffset).toBe(bigOffset);
+    expect(Array.from(decoded!.payload)).toEqual(Array.from(payload));
   });
 
-  it("adapts chunk size up on fast throughput and down on sustained backpressure stalls", () => {
-    const desktop = detectDeviceCapabilities(false, false);
-    const ctrl = new AdaptiveTransferController(desktop, 300_000);
-    expect(ctrl.currentChunkBytes).toBe(64 * 1024);
+  it("reserves 12-byte header space inside negotiated SCTP maxMessageSize", () => {
+    expect(resolveNegotiatedMaxPayload(262_144, 256 * 1024)).toBe(
+      256 * 1024 - CHUNK_HEADER_BYTES
+    );
+    expect(resolveNegotiatedMaxPayload(262_144, 128 * 1024)).toBe(
+      128 * 1024 - CHUNK_HEADER_BYTES
+    );
+    expect(resolveNegotiatedMaxPayload(65_536, 256 * 1024)).toBe(
+      64 * 1024 - CHUNK_HEADER_BYTES
+    );
+  });
 
-    // Ramp up to 128 KB then 256 KB
-    ctrl.observeThroughput(4 * 1024 * 1024, 1000);
-    expect(ctrl.currentChunkBytes).toBe(128 * 1024);
-    ctrl.observeThroughput(16 * 1024 * 1024, 2000);
-    expect(ctrl.currentChunkBytes).toBe(256 * 1024);
+  it("NEVER falls into a 16 KB death-spiral during long backpressure waits", () => {
+    const ios = detectDeviceCapabilities(true, true);
+    const ctrl = new AdaptiveTransferController(ios, 262_144);
+    const baseline = 64 * 1024 - CHUNK_HEADER_BYTES;
+    expect(ctrl.currentChunkBytes).toBe(baseline);
 
-    // Step down if a backpressure drain takes > 600ms
-    ctrl.recordBackpressureWait(850, 3100);
-    expect(ctrl.currentChunkBytes).toBe(128 * 1024);
-    expect(ctrl.backpressurePauses).toBe(1);
+    // Simulate repeated 2000ms buffer drains (the exact v1.1 regression condition)
+    ctrl.recordBackpressureWait(2000);
+    ctrl.recordBackpressureWait(2000);
+    ctrl.recordBackpressureWait(2000);
+    expect(ctrl.backpressurePauses).toBe(3);
+    expect(ctrl.avgBackpressureWaitMs).toBe(2000);
+    // Must stay at optimal 64 KB baseline instead of collapsing to 16 KB!
+    expect(ctrl.currentChunkBytes).toBe(baseline);
+  });
+
+  it("probes 128 KB under low-RTT high throughput and rolls back cleanly if throughput drops", () => {
+    const ios = detectDeviceCapabilities(true, true);
+    const ctrl = new AdaptiveTransferController(ios, 262_144);
+    const baseline64 = 64 * 1024 - CHUNK_HEADER_BYTES;
+    const tier128 = 128 * 1024 - CHUNK_HEADER_BYTES;
+
+    // Under high RTT (46 ms) or low throughput, stays stably at 64 KB
+    ctrl.observeMetrics(1 * 1024 * 1024, 46, 1500);
+    expect(ctrl.currentChunkBytes).toBe(baseline64);
+
+    // Under healthy low RTT (12 ms) and >= 4 MB/s, probes 128 KB
+    ctrl.observeMetrics(6 * 1024 * 1024, 12, 3000);
+    expect(ctrl.currentChunkBytes).toBe(tier128);
+
+    // If throughput drops > 10% after 2s probe, rolls back to 64 KB and locks
+    ctrl.observeMetrics(4.5 * 1024 * 1024, 12, 5500);
+    expect(ctrl.currentChunkBytes).toBe(baseline64);
+
+    // Does not oscillate back up after locking
+    ctrl.observeMetrics(8 * 1024 * 1024, 10, 7500);
+    expect(ctrl.currentChunkBytes).toBe(baseline64);
   });
 
   it("tracks real-time, average, and peak transfer speeds accurately", () => {
@@ -133,7 +176,6 @@ describe("v1.1 Adaptive transfer engine & speed telemetry", () => {
     expect(Math.round(s1.peakBps / (1024 * 1024))).toBe(4);
     expect(s1.etaSeconds).toBeGreaterThan(1.5);
 
-    // Burst to 10 MB/s in next 500ms window
     const s2 = tracker.record(7 * 1024 * 1024, 1000, 10 * 1024 * 1024);
     expect(Math.round(s2.averageBps / (1024 * 1024))).toBe(7);
     expect(Math.round(s2.realtimeBps / (1024 * 1024))).toBe(10);

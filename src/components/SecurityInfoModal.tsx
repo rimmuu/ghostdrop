@@ -81,10 +81,11 @@ export function SecurityInfoModal({
             <div>
               <p className="font-medium text-[#F5F7FA]">Adaptive transfer engine</p>
               <p className="tabular-nums mt-0.5">
+                {caps.dataChannelCount} unordered data channels,{" "}
                 {caps.supportsWebWorker ? "Web Worker SHA-256" : "Main-thread SHA-256"},{" "}
-                {caps.supportsOpfs ? "OPFS disk batching" : "Memory fallback"},{" "}
-                up to {formatBytes(caps.maxSafeChunkBytes)} adaptive chunks and{" "}
-                {formatBytes(caps.recommendedHighWatermarkBytes)} buffer window.
+                {caps.supportsOpfs ? "random-access OPFS" : "Memory fallback"},{" "}
+                BDP buffer {formatBytes(caps.initialHighWatermarkBytes)}–
+                {formatBytes(caps.maxHighWatermarkBytes)}.
               </p>
             </div>
           </div>

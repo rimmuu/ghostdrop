@@ -1,6 +1,9 @@
 import {
   AdaptiveTransferController,
+  CHUNK_HEADER_BYTES,
+  decodeChunkFrame,
   detectDeviceCapabilities,
+  encodeChunkFrame,
   SpeedTracker,
   type DeviceCapabilities,
 } from "./adaptive";
@@ -26,10 +29,15 @@ const DIRECT_ICE_SERVERS: RTCIceServer[] = [
 // Host-only ICE config used strictly for active same-LAN mDNS verification.
 const HOST_ONLY_ICE_SERVERS: RTCIceServer[] = [];
 
+const CONTROL_CHANNEL_LABEL = "ghostdrop-control";
+const DATA_CHANNEL_PREFIX = "ghostdrop-data-";
+
 const LAN_PROBE_TIMEOUT_MS = 5_500;
 const CONNECT_TIMEOUT_MS = 16_000;
-const PROGRESS_EMIT_INTERVAL_MS = 180;
-const DIAGNOSTICS_REFRESH_MS = 1_200;
+const PROGRESS_EMIT_INTERVAL_MS = 200;
+const DIAGNOSTICS_REFRESH_MS = 1_000;
+// Yield to browser IPC/network thread once per 256 KB burst via MessageChannel (< 0.1 ms, avoids Safari stale bufferedAmount)
+const SENDER_BURST_YIELD_BYTES = 256 * 1024;
 
 type SendSignalFn = (msg: ClientSignalMessage) => boolean;
 
@@ -44,9 +52,22 @@ type ControlMessage =
   | { type: "accept"; transferId: string; maxChunkBytes?: number }
   | { type: "decline"; transferId: string }
   | { type: "cancel"; transferId: string }
-  | { type: "file-start"; fileId: string; name: string; size: number; mimeType: string }
-  | { type: "file-end"; fileId: string; sha256: string }
+  | {
+      type: "file-start";
+      fileIndex: number;
+      fileId: string;
+      name: string;
+      size: number;
+      mimeType: string;
+    }
+  | { type: "file-end"; fileIndex: number; fileId: string; sha256: string }
   | { type: "file-ack"; fileId: string; verified: boolean; error?: string }
+  | {
+      type: "telemetry";
+      chunkBytes: number;
+      highWatermarkBytes: number;
+      backpressurePauses: number;
+    }
   | { type: "transfer-complete"; transferId: string };
 
 interface CandidatePairDiagnostics {
@@ -70,6 +91,43 @@ function randomId(): string {
     return crypto.randomUUID();
   }
   return `gd-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Zero-delay macrotask yield via MessageChannel (avoids setTimeout(0)'s 4 ms clamp
+ * while allowing Safari/WebKit to flush SCTP sockets and refresh dc.bufferedAmount).
+ */
+function createMacrotaskYielder(): { yieldNow: () => Promise<void>; close: () => void } {
+  if (typeof MessageChannel === "undefined") {
+    return {
+      yieldNow: () => new Promise((r) => setTimeout(r, 0)),
+      close: () => undefined,
+    };
+  }
+  const channel = new MessageChannel();
+  let resolver: (() => void) | null = null;
+  channel.port1.onmessage = () => {
+    const fn = resolver;
+    resolver = null;
+    fn?.();
+  };
+  return {
+    yieldNow: () =>
+      new Promise<void>((resolve) => {
+        resolver = resolve;
+        channel.port2.postMessage(null);
+      }),
+    close: () => {
+      resolver = null;
+      channel.port1.onmessage = null;
+      try {
+        channel.port1.close();
+        channel.port2.close();
+      } catch {
+        // Ignore
+      }
+    },
+  };
 }
 
 async function inspectCandidatePair(
@@ -174,7 +232,9 @@ interface ActiveTransferSession {
   peerId: string;
   direction: "sending" | "receiving";
   pc: RTCPeerConnection;
-  dc: RTCDataChannel | null;
+  controlDc: RTCDataChannel | null;
+  dataDcs: RTCDataChannel[];
+  offerSent: boolean;
   pendingIce: RTCIceCandidateInit[];
   remoteSet: boolean;
   cancelled: boolean;
@@ -184,22 +244,26 @@ interface ActiveTransferSession {
   diagnostics: TransferDiagnostics;
   lastEmitAt: number;
   lastDiagnosticsAt: number;
+  // Sender backpressure wakeup hook (single persistent handler, zero add/remove churn)
+  drainWakeup: (() => void) | null;
+  yielder: { yieldNow: () => Promise<void>; close: () => void };
   // Sender resources
   filesToSend?: Map<string, File>;
   senderHasher?: SenderHashSession;
-  peerMaxChunkBytes?: number;
   connectTimer: ReturnType<typeof setTimeout> | null;
   wakeLock: WakeLockSentinel | null;
   // Receiver resources
   manifest?: FileManifestItem[];
   receiver?: BatchedFileReceiver;
   fileReady: boolean;
-  earlyChunks: Uint8Array[];
+  earlyFrames: Uint8Array[];
+  currentFileIndex: number;
   currentFileId?: string;
   currentFileName?: string;
   currentFileMime?: string;
-  currentFileSize?: number;
+  currentFileSize: number;
   currentFileBytes: number;
+  fileBytesCompleteResolver: (() => void) | null;
   controlChain: Promise<void>;
   // Sender file-ack waiters
   ackResolvers: Map<string, (ack: { verified: boolean; error?: string }) => void>;
@@ -524,7 +588,7 @@ export class GhostDropWebRtcManager {
   }
 
   // =========================================================================
-  // 2. HIGH-THROUGHPUT ENCRYPTED DIRECT P2P FILE TRANSFER ENGINE (v1.1)
+  // 2. DUAL-PLANE RELIABLE UNORDERED P2P FILE TRANSFER ENGINE (v1.2)
   // =========================================================================
 
   async sendFilesToPeer(peer: PeerDevice, files: File[]): Promise<void> {
@@ -557,9 +621,24 @@ export class GhostDropWebRtcManager {
     const senderHasher = new SenderHashSession();
 
     const pc = new RTCPeerConnection({ iceServers: DIRECT_ICE_SERVERS });
-    const dc = pc.createDataChannel("ghostdrop-transfer", { ordered: true });
-    dc.binaryType = "arraybuffer";
-    dc.bufferedAmountLowThreshold = adaptive.lowThresholdBytes;
+
+    // Plane 1: Dedicated ordered control channel (never blocked behind file chunks)
+    const controlDc = pc.createDataChannel(CONTROL_CHANNEL_LABEL, { ordered: true });
+
+    // Plane 2: Parallel reliable unordered data channels (eliminates Wi-Fi HoL blocking!)
+    const dataDcs: RTCDataChannel[] = [];
+    const perChannelLow = Math.max(
+      64 * 1024,
+      Math.floor(adaptive.lowThresholdBytes / caps.dataChannelCount)
+    );
+    for (let idx = 0; idx < caps.dataChannelCount; idx++) {
+      const dataDc = pc.createDataChannel(`${DATA_CHANNEL_PREFIX}${idx}`, {
+        ordered: false,
+      });
+      dataDc.binaryType = "arraybuffer";
+      dataDc.bufferedAmountLowThreshold = perChannelLow;
+      dataDcs.push(dataDc);
+    }
 
     const initialDiagnostics: TransferDiagnostics = {
       icePath: "Negotiating",
@@ -568,9 +647,16 @@ export class GhostDropWebRtcManager {
       protocol: "UDP",
       rttMs: peer.lanRttMs ?? null,
       sctpMaxMessageBytes: null,
-      activeChunkBytes: adaptive.currentChunkBytes,
+      dataChannelCount: caps.dataChannelCount,
+      unorderedData: true,
+      activeChunkBytes: adaptive.currentChunkBytes + CHUNK_HEADER_BYTES,
       highWatermarkBytes: adaptive.highWatermarkBytes,
       backpressurePauses: 0,
+      avgBackpressureWaitMs: 0,
+      receiverFlushes: 0,
+      receiverQueueDepth: 0,
+      receiverPeakQueueDepth: 0,
+      outOfOrderChunks: 0,
       hashEngine: senderHasher.engine,
       storageEngine: "stream-slice",
     };
@@ -580,7 +666,9 @@ export class GhostDropWebRtcManager {
       peerId: peer.id,
       direction: "sending",
       pc,
-      dc,
+      controlDc,
+      dataDcs,
+      offerSent: false,
       pendingIce: [],
       remoteSet: false,
       cancelled: false,
@@ -590,13 +678,18 @@ export class GhostDropWebRtcManager {
       diagnostics: initialDiagnostics,
       lastEmitAt: 0,
       lastDiagnosticsAt: 0,
+      drainWakeup: null,
+      yielder: createMacrotaskYielder(),
       filesToSend: fileMap,
       senderHasher,
       connectTimer: null,
       wakeLock: null,
       fileReady: false,
-      earlyChunks: [],
+      earlyFrames: [],
+      currentFileIndex: -1,
+      currentFileSize: 0,
       currentFileBytes: 0,
+      fileBytesCompleteResolver: null,
       controlChain: Promise.resolve(),
       ackResolvers: new Map(),
       bytesTransferred: 0,
@@ -642,13 +735,18 @@ export class GhostDropWebRtcManager {
       }
     }, CONNECT_TIMEOUT_MS);
 
-    dc.onopen = () => {
-      if (this.transfer !== session || session.cancelled) return;
+    const maybeSendOffer = () => {
+      if (this.transfer !== session || session.cancelled || session.offerSent) return;
+      if (controlDc.readyState !== "open") return;
+      const openDataCount = dataDcs.filter((d) => d.readyState === "open").length;
+      if (openDataCount === 0) return;
+
+      session.offerSent = true;
       this.clearConnectTimer(session);
-      // Re-initialize adaptive limits with negotiated pc.sctp.maxMessageSize
+
       const negotiatedMax = pc.sctp?.maxMessageSize;
       session.adaptive = new AdaptiveTransferController(caps, negotiatedMax);
-      dc.bufferedAmountLowThreshold = session.adaptive.lowThresholdBytes;
+      this.applyLowThresholds(session);
 
       void this.refreshConnectionDiagnostics(session).then(() => {
         if (this.transfer !== session || session.cancelled) return;
@@ -658,22 +756,22 @@ export class GhostDropWebRtcManager {
           lanVerified: session.lanVerified,
           diagnostics: { ...session.diagnostics },
         });
-        this.sendControl(dc, {
+        this.sendControl(controlDc, {
           type: "offer",
           transferId,
           files: manifest,
           totalBytes,
-          maxChunkBytes: session.adaptive.maxChunkBytes,
+          maxChunkBytes: session.adaptive.maxChunkBytes + CHUNK_HEADER_BYTES,
         });
       });
     };
 
-    dc.onmessage = (event) => {
+    controlDc.onopen = maybeSendOffer;
+    controlDc.onmessage = (event) => {
       if (typeof event.data !== "string") return;
       this.handleSenderControlMessage(session, event.data, manifest);
     };
-
-    dc.onclose = () => {
+    controlDc.onclose = () => {
       if (
         this.transfer === session &&
         !session.cancelled &&
@@ -686,6 +784,25 @@ export class GhostDropWebRtcManager {
         );
       }
     };
+
+    for (const d of dataDcs) {
+      d.onopen = maybeSendOffer;
+      // Single persistent bufferedamountlow listener per channel (zero add/remove churn!)
+      d.onbufferedamountlow = () => {
+        if (session.drainWakeup && this.totalBufferedAmount(session) <= session.adaptive.lowThresholdBytes) {
+          const wake = session.drainWakeup;
+          session.drainWakeup = null;
+          wake();
+        }
+      };
+      d.onclose = () => {
+        if (session.drainWakeup) {
+          const wake = session.drainWakeup;
+          session.drainWakeup = null;
+          wake();
+        }
+      };
+    }
 
     try {
       const offer = await pc.createOffer();
@@ -774,9 +891,16 @@ export class GhostDropWebRtcManager {
         protocol: "UDP",
         rttMs: peer.lanRttMs ?? null,
         sctpMaxMessageBytes: null,
-        activeChunkBytes: adaptive.currentChunkBytes,
+        dataChannelCount: 0,
+        unorderedData: true,
+        activeChunkBytes: adaptive.currentChunkBytes + CHUNK_HEADER_BYTES,
         highWatermarkBytes: adaptive.highWatermarkBytes,
         backpressurePauses: 0,
+        avgBackpressureWaitMs: 0,
+        receiverFlushes: 0,
+        receiverQueueDepth: 0,
+        receiverPeakQueueDepth: 0,
+        outOfOrderChunks: 0,
         hashEngine: receiver.hashEngine,
         storageEngine: receiver.activeMode,
       };
@@ -786,7 +910,9 @@ export class GhostDropWebRtcManager {
         peerId: fromPeerId,
         direction: "receiving",
         pc,
-        dc: null,
+        controlDc: null,
+        dataDcs: [],
+        offerSent: false,
         pendingIce: [],
         remoteSet: false,
         cancelled: false,
@@ -796,12 +922,17 @@ export class GhostDropWebRtcManager {
         diagnostics: initialDiagnostics,
         lastEmitAt: 0,
         lastDiagnosticsAt: 0,
+        drainWakeup: null,
+        yielder: createMacrotaskYielder(),
         receiver,
         connectTimer: null,
         wakeLock: null,
         fileReady: false,
-        earlyChunks: [],
+        earlyFrames: [],
+        currentFileIndex: -1,
+        currentFileSize: 0,
         currentFileBytes: 0,
+        fileBytesCompleteResolver: null,
         controlChain: Promise.resolve(),
         ackResolvers: new Map(),
         bytesTransferred: 0,
@@ -815,38 +946,46 @@ export class GhostDropWebRtcManager {
       pc.ondatachannel = (event) => {
         const dc = event.channel;
         dc.binaryType = "arraybuffer";
-        session.dc = dc;
 
         const negotiatedMax = pc.sctp?.maxMessageSize;
         session.adaptive = new AdaptiveTransferController(caps, negotiatedMax);
 
-        dc.onmessage = (msgEvent) => {
-          if (typeof msgEvent.data === "string") {
-            this.handleReceiverControlMessage(session, peer, msgEvent.data);
-          } else if (msgEvent.data instanceof ArrayBuffer) {
-            this.handleReceiverBinaryChunk(session, new Uint8Array(msgEvent.data));
-          } else if (msgEvent.data instanceof Blob) {
-            void (msgEvent.data as Blob).arrayBuffer().then((buf) => {
-              this.handleReceiverBinaryChunk(session, new Uint8Array(buf));
-            });
-          }
-        };
-
-        dc.onclose = () => {
-          if (
-            this.transfer === session &&
-            !session.cancelled &&
-            this.transferState &&
-            !["completed", "declined", "cancelled", "error"].includes(
-              this.transferState.status
-            )
-          ) {
-            this.failTransfer(
-              session,
-              "Sender disconnected before transfer completed."
-            );
-          }
-        };
+        if (dc.label === CONTROL_CHANNEL_LABEL || dc.label === "ghostdrop-transfer") {
+          session.controlDc = dc;
+          dc.onmessage = (msgEvent) => {
+            if (typeof msgEvent.data === "string") {
+              this.handleReceiverControlMessage(session, peer, msgEvent.data);
+            }
+          };
+          dc.onclose = () => {
+            if (
+              this.transfer === session &&
+              !session.cancelled &&
+              this.transferState &&
+              !["completed", "declined", "cancelled", "error"].includes(
+                this.transferState.status
+              )
+            ) {
+              this.failTransfer(
+                session,
+                "Sender disconnected before transfer completed."
+              );
+            }
+          };
+        } else if (dc.label.startsWith(DATA_CHANNEL_PREFIX)) {
+          session.dataDcs.push(dc);
+          session.diagnostics.dataChannelCount = session.dataDcs.length;
+          session.diagnostics.unorderedData = !dc.ordered;
+          dc.onmessage = (msgEvent) => {
+            if (msgEvent.data instanceof ArrayBuffer) {
+              this.handleReceiverBinaryFrame(session, new Uint8Array(msgEvent.data));
+            } else if (msgEvent.data instanceof Blob) {
+              void (msgEvent.data as Blob).arrayBuffer().then((buf) => {
+                this.handleReceiverBinaryFrame(session, new Uint8Array(buf));
+              });
+            }
+          };
+        }
       };
 
       try {
@@ -905,7 +1044,7 @@ export class GhostDropWebRtcManager {
 
   async acceptIncomingOffer(transferId: string): Promise<void> {
     const session = this.transfer;
-    if (!session || session.transferId !== transferId || !session.dc || !session.manifest) {
+    if (!session || session.transferId !== transferId || !session.controlDc || !session.manifest) {
       return;
     }
     const peer = this.callbacks.getPeer(session.peerId);
@@ -942,10 +1081,10 @@ export class GhostDropWebRtcManager {
       startedAt: Date.now(),
     });
 
-    this.sendControl(session.dc, {
+    this.sendControl(session.controlDc, {
       type: "accept",
       transferId,
-      maxChunkBytes: session.adaptive.maxChunkBytes,
+      maxChunkBytes: session.adaptive.maxChunkBytes + CHUNK_HEADER_BYTES,
     });
   }
 
@@ -953,8 +1092,8 @@ export class GhostDropWebRtcManager {
     const session = this.transfer;
     this.callbacks.onIncomingOffer(null);
     if (!session || session.transferId !== transferId) return;
-    if (session.dc && session.dc.readyState === "open") {
-      this.sendControl(session.dc, { type: "decline", transferId });
+    if (session.controlDc && session.controlDc.readyState === "open") {
+      this.sendControl(session.controlDc, { type: "decline", transferId });
     }
     await this.teardownTransfer(session, false);
     if (this.transfer === session) {
@@ -967,8 +1106,18 @@ export class GhostDropWebRtcManager {
     this.callbacks.onIncomingOffer(null);
     if (!session) return;
     session.cancelled = true;
-    if (session.dc && session.dc.readyState === "open") {
-      this.sendControl(session.dc, { type: "cancel", transferId: session.transferId });
+    if (session.drainWakeup) {
+      const wake = session.drainWakeup;
+      session.drainWakeup = null;
+      wake();
+    }
+    if (session.fileBytesCompleteResolver) {
+      const resolve = session.fileBytesCompleteResolver;
+      session.fileBytesCompleteResolver = null;
+      resolve();
+    }
+    if (session.controlDc && session.controlDc.readyState === "open") {
+      this.sendControl(session.controlDc, { type: "cancel", transferId: session.transferId });
     }
     this.patchTransferState({ status: "cancelled" });
     await this.teardownTransfer(session, true);
@@ -983,7 +1132,7 @@ export class GhostDropWebRtcManager {
   }
 
   // =========================================================================
-  // SENDER PIPELINED ENGINE (BLOCK READ-AHEAD + WORKER SHA-256 + ADAPTIVE CHUNKS)
+  // SENDER PIPELINED ENGINE (BDP WATERMARKS + PARALLEL UNORDERED CHANNELS)
   // =========================================================================
 
   private handleSenderControlMessage(
@@ -1008,6 +1157,11 @@ export class GhostDropWebRtcManager {
 
     if (msg.type === "cancel" && msg.transferId === session.transferId) {
       session.cancelled = true;
+      if (session.drainWakeup) {
+        const wake = session.drainWakeup;
+        session.drainWakeup = null;
+        wake();
+      }
       this.patchTransferState({ status: "cancelled" });
       void this.teardownTransfer(session, false);
       if (this.transfer === session) this.transfer = null;
@@ -1015,16 +1169,13 @@ export class GhostDropWebRtcManager {
     }
 
     if (msg.type === "accept" && msg.transferId === session.transferId) {
-      // Honor receiver's safe max chunk ceiling (e.g., Desktop -> iPhone clamps to iPhone's safe cap)
       if (msg.maxChunkBytes && Number.isFinite(msg.maxChunkBytes)) {
-        const clampedMax = Math.min(session.adaptive.maxChunkBytes, msg.maxChunkBytes);
+        const clampedMax = Math.min(session.caps.maxSafeChunkBytes, msg.maxChunkBytes);
         session.adaptive = new AdaptiveTransferController(
           { ...session.caps, maxSafeChunkBytes: clampedMax },
           session.pc.sctp?.maxMessageSize
         );
-        if (session.dc) {
-          session.dc.bufferedAmountLowThreshold = session.adaptive.lowThresholdBytes;
-        }
+        this.applyLowThresholds(session);
       }
       void this.streamAllFiles(session, manifest);
       return;
@@ -1039,12 +1190,51 @@ export class GhostDropWebRtcManager {
     }
   }
 
+  private totalBufferedAmount(session: ActiveTransferSession): number {
+    let total = 0;
+    for (const dc of session.dataDcs) {
+      if (dc.readyState === "open") {
+        total += dc.bufferedAmount;
+      }
+    }
+    return total;
+  }
+
+  private pickLeastBufferedDataChannel(session: ActiveTransferSession): RTCDataChannel | null {
+    let best: RTCDataChannel | null = null;
+    for (const dc of session.dataDcs) {
+      if (dc.readyState !== "open") continue;
+      if (!best || dc.bufferedAmount < best.bufferedAmount) {
+        best = dc;
+      }
+    }
+    return best;
+  }
+
+  private applyLowThresholds(session: ActiveTransferSession): void {
+    const openCount = Math.max(
+      1,
+      session.dataDcs.filter((d) => d.readyState === "open").length || session.dataDcs.length
+    );
+    const perChannelLow = Math.max(
+      64 * 1024,
+      Math.floor(session.adaptive.lowThresholdBytes / openCount)
+    );
+    for (const dc of session.dataDcs) {
+      try {
+        dc.bufferedAmountLowThreshold = perChannelLow;
+      } catch {
+        // Ignore on closing channels
+      }
+    }
+  }
+
   private async streamAllFiles(
     session: ActiveTransferSession,
     manifest: FileManifestItem[]
   ): Promise<void> {
-    const dc = session.dc;
-    if (!dc || dc.readyState !== "open" || !session.filesToSend || !session.senderHasher) {
+    const controlDc = session.controlDc;
+    if (!controlDc || controlDc.readyState !== "open" || !session.filesToSend || !session.senderHasher) {
       return;
     }
 
@@ -1066,28 +1256,31 @@ export class GhostDropWebRtcManager {
         this.updateFileEntry(item.id, { status: "active" });
         session.senderHasher.startFile();
 
-        this.sendControl(dc, {
+        this.sendControl(controlDc, {
           type: "file-start",
+          fileIndex: fileIdx,
           fileId: item.id,
           name: item.name,
           size: item.size,
           mimeType: item.type,
         });
 
-        // Read-ahead pipelining: read 2-4 MB blocks at once and prefetch next block concurrently
         let blockOffset = 0;
         let fileTransferred = 0;
+        let burstBytesSinceYield = 0;
+
         let nextBlockPromise: Promise<ArrayBuffer> | null =
           file.size > 0
             ? file.slice(0, Math.min(readBlockBytes, file.size)).arrayBuffer()
             : null;
 
         while (nextBlockPromise) {
-          if (session.cancelled || dc.readyState !== "open") return;
+          if (session.cancelled || controlDc.readyState !== "open") return;
 
           const currentBlock = await nextBlockPromise;
-          if (session.cancelled || dc.readyState !== "open") return;
+          if (session.cancelled || controlDc.readyState !== "open") return;
 
+          const currentBlockFileStart = blockOffset;
           blockOffset += currentBlock.byteLength;
           nextBlockPromise =
             blockOffset < file.size
@@ -1096,51 +1289,68 @@ export class GhostDropWebRtcManager {
                   .arrayBuffer()
               : null;
 
-          // Dispatch entire 2-4 MB block to Hash Web Worker asynchronously (runs on separate core!)
+          // Hash full 2-4 MB block asynchronously in Hash Web Worker
           session.senderHasher.updateBlock(currentBlock);
 
-          // Pump chunks tightly from in-memory block without disk IPC stalls
           const blockBytes = new Uint8Array(currentBlock);
           let pos = 0;
-          while (pos < blockBytes.byteLength) {
-            if (session.cancelled || dc.readyState !== "open") return;
 
-            if (dc.bufferedAmount > session.adaptive.highWatermarkBytes) {
+          while (pos < blockBytes.byteLength) {
+            if (session.cancelled || controlDc.readyState !== "open") return;
+
+            if (this.totalBufferedAmount(session) > session.adaptive.highWatermarkBytes) {
               const pauseStart = performance.now();
-              await this.waitForBackpressure(dc, session);
-              if (session.cancelled || dc.readyState !== "open") return;
-              session.adaptive.recordBackpressureWait(
-                performance.now() - pauseStart,
-                performance.now()
-              );
+              await this.waitForBackpressure(session);
+              if (session.cancelled || controlDc.readyState !== "open") return;
+              session.adaptive.recordBackpressureWait(performance.now() - pauseStart);
+              burstBytesSinceYield = 0;
+            } else if (burstBytesSinceYield >= SENDER_BURST_YIELD_BYTES) {
+              // Yield briefly (< 0.1 ms) via MessageChannel so Safari/WebKit flushes SCTP packets
+              // and refreshes dc.bufferedAmount without blocking the main thread
+              burstBytesSinceYield = 0;
+              await session.yielder.yieldNow();
+              if (session.cancelled || controlDc.readyState !== "open") return;
             }
 
-            const chunkLen = Math.min(
+            const dataDc = this.pickLeastBufferedDataChannel(session);
+            if (!dataDc) {
+              throw new Error("All peer data channels closed unexpectedly.");
+            }
+
+            const payloadLen = Math.min(
               session.adaptive.currentChunkBytes,
               blockBytes.byteLength - pos
             );
-            const slice = blockBytes.subarray(pos, pos + chunkLen);
-            dc.send(slice);
+            const byteOffset = currentBlockFileStart + pos;
+            const frame = encodeChunkFrame(
+              fileIdx,
+              byteOffset,
+              blockBytes.subarray(pos, pos + payloadLen)
+            );
 
-            pos += chunkLen;
-            fileTransferred += chunkLen;
-            session.bytesTransferred += chunkLen;
+            dataDc.send(frame as unknown as ArrayBufferView<ArrayBuffer>);
+
+            pos += payloadLen;
+            fileTransferred += payloadLen;
+            burstBytesSinceYield += payloadLen;
+            session.bytesTransferred += payloadLen;
 
             this.maybeEmitProgress(session, item.id, fileTransferred, false);
           }
         }
 
-        // Wait for Hash Web Worker to return final SHA-256 (already almost done in parallel!)
+        // Wait for Hash Web Worker to finalize SHA-256 while remaining SCTP buffer drains
         this.patchTransferState({ status: "verifying" });
         const sha256 = await session.senderHasher.digestHex();
-        if (session.cancelled || dc.readyState !== "open") return;
+        if (session.cancelled || controlDc.readyState !== "open") return;
 
         const ackPromise = new Promise<{ verified: boolean; error?: string }>((resolve) => {
           session.ackResolvers.set(item.id, resolve);
         });
 
-        this.sendControl(dc, {
+        this.sendControl(controlDc, {
           type: "file-end",
+          fileIndex: fileIdx,
           fileId: item.id,
           sha256,
         });
@@ -1163,7 +1373,9 @@ export class GhostDropWebRtcManager {
         }
       }
 
-      this.sendControl(dc, {
+      // Send final truthful sender telemetry before completing
+      this.sendSenderTelemetry(session);
+      this.sendControl(controlDc, {
         type: "transfer-complete",
         transferId: session.transferId,
       });
@@ -1189,7 +1401,7 @@ export class GhostDropWebRtcManager {
       setTimeout(() => {
         void this.teardownTransfer(session, false);
         if (this.transfer === session) this.transfer = null;
-      }, 400);
+      }, 450);
     } catch (err) {
       if (!session.cancelled) {
         this.failTransfer(
@@ -1200,11 +1412,8 @@ export class GhostDropWebRtcManager {
     }
   }
 
-  private waitForBackpressure(
-    dc: RTCDataChannel,
-    session: ActiveTransferSession
-  ): Promise<void> {
-    if (dc.bufferedAmount <= session.adaptive.highWatermarkBytes) {
+  private waitForBackpressure(session: ActiveTransferSession): Promise<void> {
+    if (this.totalBufferedAmount(session) <= session.adaptive.lowThresholdBytes) {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
@@ -1212,28 +1421,38 @@ export class GhostDropWebRtcManager {
       const finish = () => {
         if (done) return;
         done = true;
-        dc.removeEventListener("bufferedamountlow", finish);
-        dc.removeEventListener("close", finish);
+        if (session.drainWakeup === finish) {
+          session.drainWakeup = null;
+        }
         clearInterval(safetyTimer);
         resolve();
       };
-      dc.addEventListener("bufferedamountlow", finish);
-      dc.addEventListener("close", finish);
-      // Lightweight safety fallback only while paused (avoids tight 20ms main-thread wakeups)
+      session.drainWakeup = finish;
+      // Crisp 25 ms fallback ONLY while paused in case Safari misses a bufferedamountlow transition
       const safetyTimer = setInterval(() => {
         if (
           session.cancelled ||
-          dc.readyState !== "open" ||
-          dc.bufferedAmount <= session.adaptive.lowThresholdBytes
+          session.controlDc?.readyState !== "open" ||
+          this.totalBufferedAmount(session) <= session.adaptive.lowThresholdBytes
         ) {
           finish();
         }
-      }, 60);
+      }, 25);
+    });
+  }
+
+  private sendSenderTelemetry(session: ActiveTransferSession): void {
+    if (!session.controlDc || session.controlDc.readyState !== "open") return;
+    this.sendControl(session.controlDc, {
+      type: "telemetry",
+      chunkBytes: session.adaptive.currentChunkBytes + CHUNK_HEADER_BYTES,
+      highWatermarkBytes: session.adaptive.highWatermarkBytes,
+      backpressurePauses: session.adaptive.backpressurePauses,
     });
   }
 
   // =========================================================================
-  // RECEIVER BATCHED WORKER ENGINE (OPFS SYNC HANDLE + WORKER SHA-256)
+  // RECEIVER RANDOM-ACCESS OPFS ENGINE (UNORDERED DATA + ORDERED CONTROL)
   // =========================================================================
 
   private handleReceiverControlMessage(
@@ -1272,8 +1491,20 @@ export class GhostDropWebRtcManager {
       return;
     }
 
+    if (msg.type === "telemetry") {
+      session.diagnostics.senderChunkBytes = msg.chunkBytes;
+      session.diagnostics.senderHighWatermarkBytes = msg.highWatermarkBytes;
+      session.diagnostics.senderBackpressurePauses = msg.backpressurePauses;
+      return;
+    }
+
     if (msg.type === "cancel") {
       session.cancelled = true;
+      if (session.fileBytesCompleteResolver) {
+        const resolve = session.fileBytesCompleteResolver;
+        session.fileBytesCompleteResolver = null;
+        resolve();
+      }
       this.callbacks.onIncomingOffer(null);
       if (this.transferState) {
         this.patchTransferState({ status: "cancelled" });
@@ -1285,7 +1516,7 @@ export class GhostDropWebRtcManager {
 
     if (msg.type === "file-start") {
       session.fileReady = false;
-      session.earlyChunks = [];
+      session.currentFileIndex = msg.fileIndex;
       session.currentFileId = msg.fileId;
       session.currentFileName = msg.name;
       session.currentFileMime = msg.mimeType;
@@ -1300,12 +1531,13 @@ export class GhostDropWebRtcManager {
           session.diagnostics.storageEngine = mode;
           session.fileReady = true;
 
-          // Flush any binary chunks that arrived while openFile() was resolving
-          if (session.earlyChunks.length > 0) {
-            for (const buffered of session.earlyChunks) {
-              this.ingestReceiverChunk(session, buffered);
+          // Flush any data frames that arrived slightly before openFile() finished
+          if (session.earlyFrames.length > 0) {
+            const pendingFrames = session.earlyFrames;
+            session.earlyFrames = [];
+            for (const frame of pendingFrames) {
+              this.ingestReceiverFrame(session, frame);
             }
-            session.earlyChunks = [];
           }
 
           this.updateFileEntry(msg.fileId, { status: "active" });
@@ -1319,8 +1551,8 @@ export class GhostDropWebRtcManager {
             err instanceof Error
               ? err.message
               : "Insufficient storage to receive this file.";
-          if (session.dc && session.dc.readyState === "open") {
-            this.sendControl(session.dc, {
+          if (session.controlDc && session.controlDc.readyState === "open") {
+            this.sendControl(session.controlDc, {
               type: "file-ack",
               fileId: msg.fileId,
               verified: false,
@@ -1336,11 +1568,24 @@ export class GhostDropWebRtcManager {
     if (msg.type === "file-end") {
       session.controlChain = session.controlChain.then(async () => {
         if (session.cancelled || !session.receiver) return;
+
+        // Wait until every byte sent on unordered data channels has arrived!
+        if (session.currentFileBytes < session.currentFileSize) {
+          await new Promise<void>((resolve) => {
+            if (session.cancelled || session.currentFileBytes >= session.currentFileSize) {
+              resolve();
+              return;
+            }
+            session.fileBytesCompleteResolver = resolve;
+          });
+        }
+        if (session.cancelled) return;
+
         this.patchTransferState({ status: "verifying" });
 
         const fileName = session.currentFileName || "download";
         const mimeType = session.currentFileMime || "application/octet-stream";
-        const fileSize = session.currentFileSize ?? 0;
+        const fileSize = session.currentFileSize;
 
         session.fileReady = false;
         const result = await session.receiver.finalizeAndDownload(
@@ -1351,8 +1596,8 @@ export class GhostDropWebRtcManager {
         if (session.cancelled) return;
 
         if (!result.verified) {
-          if (session.dc && session.dc.readyState === "open") {
-            this.sendControl(session.dc, {
+          if (session.controlDc && session.controlDc.readyState === "open") {
+            this.sendControl(session.controlDc, {
               type: "file-ack",
               fileId: msg.fileId,
               verified: false,
@@ -1373,8 +1618,8 @@ export class GhostDropWebRtcManager {
           verified: true,
         });
 
-        if (session.dc && session.dc.readyState === "open") {
-          this.sendControl(session.dc, {
+        if (session.controlDc && session.controlDc.readyState === "open") {
+          this.sendControl(session.controlDc, {
             type: "file-ack",
             fileId: msg.fileId,
             verified: true,
@@ -1412,31 +1657,43 @@ export class GhostDropWebRtcManager {
     }
   }
 
-  private handleReceiverBinaryChunk(
+  private handleReceiverBinaryFrame(
     session: ActiveTransferSession,
-    bytes: Uint8Array
+    frame: Uint8Array
   ): void {
     if (session.cancelled) return;
     if (!session.fileReady) {
-      session.earlyChunks.push(bytes);
+      session.earlyFrames.push(frame);
       return;
     }
-    this.ingestReceiverChunk(session, bytes);
+    this.ingestReceiverFrame(session, frame);
   }
 
-  private ingestReceiverChunk(
+  private ingestReceiverFrame(
     session: ActiveTransferSession,
-    bytes: Uint8Array
+    rawFrame: Uint8Array
   ): void {
     if (session.cancelled || !session.receiver) return;
-    // Track actual received chunk size for diagnostics
-    if (bytes.byteLength >= 16 * 1024) {
-      session.diagnostics.activeChunkBytes = bytes.byteLength;
+    const decoded = decodeChunkFrame(rawFrame);
+    if (!decoded) return;
+    if (decoded.fileIndex !== session.currentFileIndex) return;
+
+    if (rawFrame.byteLength >= 16 * 1024) {
+      session.diagnostics.activeChunkBytes = rawFrame.byteLength;
     }
-    // Synchronous append into 2-4 MB staging buffer (zero per-chunk Promise/IPC!)
-    session.receiver.pushChunk(bytes);
-    session.currentFileBytes += bytes.byteLength;
-    session.bytesTransferred += bytes.byteLength;
+
+    session.receiver.pushChunkAt(decoded.byteOffset, decoded.payload);
+    session.currentFileBytes += decoded.payload.byteLength;
+    session.bytesTransferred += decoded.payload.byteLength;
+
+    if (
+      session.fileBytesCompleteResolver &&
+      session.currentFileBytes >= session.currentFileSize
+    ) {
+      const resolve = session.fileBytesCompleteResolver;
+      session.fileBytesCompleteResolver = null;
+      resolve();
+    }
 
     this.maybeEmitProgress(
       session,
@@ -1520,11 +1777,25 @@ export class GhostDropWebRtcManager {
     const sctpMax = session.pc.sctp?.maxMessageSize;
     session.diagnostics.sctpMaxMessageBytes =
       typeof sctpMax === "number" && Number.isFinite(sctpMax) ? sctpMax : null;
-    if (session.direction === "sending") {
-      session.diagnostics.activeChunkBytes = session.adaptive.currentChunkBytes;
+
+    const openDataCount = session.dataDcs.filter((d) => d.readyState === "open").length;
+    if (openDataCount > 0) {
+      session.diagnostics.dataChannelCount = openDataCount;
     }
-    session.diagnostics.highWatermarkBytes = session.adaptive.highWatermarkBytes;
-    session.diagnostics.backpressurePauses = session.adaptive.backpressurePauses;
+
+    if (session.direction === "sending") {
+      session.diagnostics.activeChunkBytes =
+        session.adaptive.currentChunkBytes + CHUNK_HEADER_BYTES;
+      session.diagnostics.highWatermarkBytes = session.adaptive.highWatermarkBytes;
+      session.diagnostics.backpressurePauses = session.adaptive.backpressurePauses;
+      session.diagnostics.avgBackpressureWaitMs = session.adaptive.avgBackpressureWaitMs;
+    } else if (session.receiver) {
+      const stats = session.receiver.getStats();
+      session.diagnostics.receiverFlushes = stats.flushCount;
+      session.diagnostics.receiverQueueDepth = stats.queueDepth;
+      session.diagnostics.receiverPeakQueueDepth = stats.peakQueueDepth;
+      session.diagnostics.outOfOrderChunks = stats.outOfOrderChunks;
+    }
   }
 
   private maybeEmitProgress(
@@ -1554,12 +1825,23 @@ export class GhostDropWebRtcManager {
     );
 
     if (session.direction === "sending") {
-      session.adaptive.observeThroughput(speed.realtimeBps, now);
+      const prevLow = session.adaptive.lowThresholdBytes;
+      session.adaptive.observeMetrics(
+        speed.realtimeBps,
+        session.diagnostics.rttMs,
+        now
+      );
+      if (session.adaptive.lowThresholdBytes !== prevLow) {
+        this.applyLowThresholds(session);
+      }
     }
 
     if (now - session.lastDiagnosticsAt >= DIAGNOSTICS_REFRESH_MS) {
       session.lastDiagnosticsAt = now;
       void this.refreshConnectionDiagnostics(session);
+      if (session.direction === "sending") {
+        this.sendSenderTelemetry(session);
+      }
     }
 
     this.syncDiagnosticsSnapshot(session);
@@ -1646,6 +1928,19 @@ export class GhostDropWebRtcManager {
     notifyHangup: boolean
   ): Promise<void> {
     this.clearConnectTimer(session);
+    session.yielder.close();
+
+    if (session.drainWakeup) {
+      const wake = session.drainWakeup;
+      session.drainWakeup = null;
+      wake();
+    }
+    if (session.fileBytesCompleteResolver) {
+      const resolve = session.fileBytesCompleteResolver;
+      session.fileBytesCompleteResolver = null;
+      resolve();
+    }
+
     for (const resolve of session.ackResolvers.values()) {
       resolve({ verified: false, error: "Transfer cancelled" });
     }
@@ -1684,11 +1979,18 @@ export class GhostDropWebRtcManager {
     }
 
     try {
-      if (session.dc) {
-        session.dc.onopen = null;
-        session.dc.onmessage = null;
-        session.dc.onclose = null;
-        session.dc.close();
+      if (session.controlDc) {
+        session.controlDc.onopen = null;
+        session.controlDc.onmessage = null;
+        session.controlDc.onclose = null;
+        session.controlDc.close();
+      }
+      for (const dc of session.dataDcs) {
+        dc.onopen = null;
+        dc.onmessage = null;
+        dc.onbufferedamountlow = null;
+        dc.onclose = null;
+        dc.close();
       }
       session.pc.onicecandidate = null;
       session.pc.ondatachannel = null;

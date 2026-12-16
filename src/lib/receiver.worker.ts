@@ -1,9 +1,16 @@
-// Dedicated Web Worker combining OPFS FileSystemSyncAccessHandle (supported on iOS Safari 15.2+,
-// macOS Safari, Chrome, Firefox) + batched writes + off-main-thread StreamingSha256.
+// Dedicated Web Worker combining random-access OPFS FileSystemSyncAccessHandle
+// (native on iOS Safari 15.2+, macOS Safari, Chrome, Firefox) + off-main-thread StreamingSha256.
+//
+// Supports out-of-order reliable DataChannel writes directly to their exact byteOffset on disk
+// with ZERO extra RAM buffering, computing sequential SHA-256 on the fly when chunks arrive
+// in order and finishing any out-of-order tail sequentially via syncHandle.read() on finalize!
+
 import { StreamingSha256 } from "./sha256";
 
 type SyncHandle = {
   write(buffer: ArrayBufferView | ArrayBuffer, options?: { at?: number }): number;
+  read(buffer: ArrayBufferView | ArrayBuffer, options?: { at?: number }): number;
+  truncate(newSize: number): void;
   flush(): void;
   close(): void;
 };
@@ -21,8 +28,9 @@ type ReceiverWorkerRequest =
       memoryFallbackLimit: number;
     }
   | {
-      type: "write";
+      type: "write-at";
       reqId: number;
+      byteOffset: number;
       buffer: ArrayBuffer;
     }
   | {
@@ -65,14 +73,28 @@ type ReceiverWorkerResponse =
       message: string;
     };
 
+const workerSelf = self as unknown as {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  onmessage: ((event: MessageEvent<ReceiverWorkerRequest>) => void) | null;
+};
+
 let activeMode: "opfs-sync" | "opfs-writable" | "memory" = "memory";
 let opfsRoot: FileSystemDirectoryHandle | null = null;
 let opfsFileName: string | undefined;
 let syncHandle: SyncHandle | null = null;
 let writableStream: FileSystemWritableFileStream | null = null;
-let writeOffset = 0;
-let memoryChunks: ArrayBuffer[] = [];
+let expectedFileSize = 0;
+
+// In-order incremental hash progress (in opfs-sync mode, out-of-order chunks write straight
+// to disk and we finish hashing sequentially from hashedUpTo -> expectedFileSize on finalize)
 let hasher: StreamingSha256 | null = null;
+let hashedUpTo = 0;
+let sawOutOfOrderInSync = false;
+
+// Fallback reorder buffer for sequential-only sinks (opfs-writable / memory)
+let nextSequentialOffset = 0;
+let reorderMap = new Map<number, Uint8Array>();
+let memoryChunks: ArrayBuffer[] = [];
 
 async function cleanupCurrent(removeOpfsFile: boolean): Promise<void> {
   if (syncHandle) {
@@ -99,23 +121,45 @@ async function cleanupCurrent(removeOpfsFile: boolean): Promise<void> {
     }
   }
   opfsFileName = undefined;
-  writeOffset = 0;
+  expectedFileSize = 0;
+  hashedUpTo = 0;
+  sawOutOfOrderInSync = false;
+  nextSequentialOffset = 0;
+  reorderMap.clear();
   memoryChunks = [];
   hasher = null;
 }
 
-const workerSelf = self as unknown as {
-  postMessage(message: unknown, transfer?: Transferable[]): void;
-  onmessage: ((event: MessageEvent<ReceiverWorkerRequest>) => void) | null;
-};
+async function drainSequentialFallback(): Promise<void> {
+  while (reorderMap.has(nextSequentialOffset)) {
+    const chunk = reorderMap.get(nextSequentialOffset)!;
+    reorderMap.delete(nextSequentialOffset);
+    if (hasher) hasher.update(chunk);
+
+    if (activeMode === "opfs-writable" && writableStream) {
+      await writableStream.write(chunk as unknown as BufferSource);
+    } else {
+      const exactBuffer =
+        chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
+          ? (chunk.buffer as ArrayBuffer)
+          : (chunk.slice().buffer as ArrayBuffer);
+      memoryChunks.push(exactBuffer);
+    }
+    nextSequentialOffset += chunk.byteLength;
+  }
+}
 
 workerSelf.onmessage = async (event: MessageEvent<ReceiverWorkerRequest>) => {
   const msg = event.data;
   try {
     if (msg.type === "open") {
       await cleanupCurrent(true);
+      expectedFileSize = msg.expectedSize;
       hasher = new StreamingSha256();
-      writeOffset = 0;
+      hashedUpTo = 0;
+      sawOutOfOrderInSync = false;
+      nextSequentialOffset = 0;
+      reorderMap = new Map();
       memoryChunks = [];
 
       let opened = false;
@@ -132,9 +176,16 @@ workerSelf.onmessage = async (event: MessageEvent<ReceiverWorkerRequest>) => {
             create: true,
           })) as FileHandleWithSync;
 
-          // Prefer synchronous OPFS AccessHandle inside Worker (fastest path & works on iOS Safari!)
           if (typeof handle.createSyncAccessHandle === "function") {
             syncHandle = await handle.createSyncAccessHandle();
+            // Pre-allocate exact file size so out-of-order writes avoid filesystem fragmentation
+            if (expectedFileSize > 0 && typeof syncHandle.truncate === "function") {
+              try {
+                syncHandle.truncate(expectedFileSize);
+              } catch {
+                // Non-fatal if browser ignores pre-truncation
+              }
+            }
             activeMode = "opfs-sync";
             opfsFileName = safeName;
             opened = true;
@@ -145,7 +196,6 @@ workerSelf.onmessage = async (event: MessageEvent<ReceiverWorkerRequest>) => {
             opened = true;
           }
         } catch {
-          // Fall back cleanly if OPFS is unavailable (e.g. Private Browsing)
           opfsRoot = null;
           opfsFileName = undefined;
         }
@@ -168,52 +218,78 @@ workerSelf.onmessage = async (event: MessageEvent<ReceiverWorkerRequest>) => {
         mode: activeMode,
         opfsFileName,
       };
-      self.postMessage(res);
+      workerSelf.postMessage(res);
       return;
     }
 
-    if (msg.type === "write") {
+    if (msg.type === "write-at") {
       if (!hasher) throw new Error("Receiver sink not initialized");
       const bytes = new Uint8Array(msg.buffer);
-      hasher.update(bytes);
 
       if (activeMode === "opfs-sync" && syncHandle) {
+        // Write directly at exact byteOffset on flash — zero RAM reorder queue!
         let localOffset = 0;
         while (localOffset < bytes.byteLength) {
           const view = localOffset === 0 ? bytes : bytes.subarray(localOffset);
-          const written = syncHandle.write(view, { at: writeOffset });
+          const written = syncHandle.write(view, { at: msg.byteOffset + localOffset });
           if (written <= 0) {
             throw new Error("OPFS sync write made no progress");
           }
-          writeOffset += written;
           localOffset += written;
         }
-      } else if (activeMode === "opfs-writable" && writableStream) {
-        await writableStream.write(bytes);
-        writeOffset += bytes.byteLength;
+
+        // Hash inline whenever packets arrive contiguously in order
+        if (!sawOutOfOrderInSync && msg.byteOffset === hashedUpTo) {
+          hasher.update(bytes);
+          hashedUpTo += bytes.byteLength;
+        } else if (msg.byteOffset > hashedUpTo) {
+          sawOutOfOrderInSync = true;
+        }
       } else {
-        memoryChunks.push(msg.buffer);
-        writeOffset += bytes.byteLength;
+        // Sequential-only fallback: buffer any out-of-order chunk until gap closes
+        reorderMap.set(msg.byteOffset, bytes);
+        await drainSequentialFallback();
       }
 
       const res: ReceiverWorkerResponse = { type: "written", reqId: msg.reqId };
-      self.postMessage(res);
+      workerSelf.postMessage(res);
       return;
     }
 
     if (msg.type === "finalize") {
       if (!hasher) throw new Error("Receiver sink not initialized");
-      const actualSha256 = hasher.digestHex();
-      const verified = actualSha256 === msg.expectedSha256;
 
       if (activeMode === "opfs-sync" && syncHandle) {
+        // Complete sequential SHA-256 across any out-of-order tail directly from OPFS flash
+        if (hashedUpTo < expectedFileSize) {
+          const readBuf = new Uint8Array(4 * 1024 * 1024);
+          let pos = hashedUpTo;
+          while (pos < expectedFileSize) {
+            const toRead = Math.min(readBuf.byteLength, expectedFileSize - pos);
+            const slice = toRead === readBuf.byteLength ? readBuf : readBuf.subarray(0, toRead);
+            const readCount = syncHandle.read(slice, { at: pos });
+            if (readCount <= 0) {
+              throw new Error("Unexpected EOF while verifying OPFS file integrity");
+            }
+            hasher.update(readCount === toRead ? slice : slice.subarray(0, readCount));
+            pos += readCount;
+          }
+          hashedUpTo = pos;
+        }
+
         syncHandle.flush();
         syncHandle.close();
         syncHandle = null;
-      } else if (activeMode === "opfs-writable" && writableStream) {
-        await writableStream.close();
-        writableStream = null;
+      } else {
+        await drainSequentialFallback();
+        if (writableStream) {
+          await writableStream.close();
+          writableStream = null;
+        }
       }
+
+      const actualSha256 = hasher.digestHex();
+      const verified = actualSha256 === msg.expectedSha256;
 
       if (!verified) {
         await cleanupCurrent(true);
@@ -224,7 +300,7 @@ workerSelf.onmessage = async (event: MessageEvent<ReceiverWorkerRequest>) => {
           sha256: actualSha256,
           mode: activeMode,
         };
-        self.postMessage(res);
+        workerSelf.postMessage(res);
         return;
       }
 
@@ -232,11 +308,13 @@ workerSelf.onmessage = async (event: MessageEvent<ReceiverWorkerRequest>) => {
       const fileNameSnapshot = opfsFileName;
       const chunksSnapshot = modeSnapshot === "memory" ? memoryChunks : undefined;
 
-      // Keep OPFS file intact for main thread download; reset internal handles
       opfsFileName = undefined;
       memoryChunks = [];
+      reorderMap.clear();
       hasher = null;
-      writeOffset = 0;
+      hashedUpTo = 0;
+      sawOutOfOrderInSync = false;
+      nextSequentialOffset = 0;
 
       const res: ReceiverWorkerResponse = {
         type: "finalized",
@@ -258,7 +336,7 @@ workerSelf.onmessage = async (event: MessageEvent<ReceiverWorkerRequest>) => {
     if (msg.type === "abort") {
       await cleanupCurrent(true);
       const res: ReceiverWorkerResponse = { type: "aborted", reqId: msg.reqId };
-      self.postMessage(res);
+      workerSelf.postMessage(res);
     }
   } catch (err) {
     const res: ReceiverWorkerResponse = {
@@ -266,6 +344,6 @@ workerSelf.onmessage = async (event: MessageEvent<ReceiverWorkerRequest>) => {
       reqId: msg.reqId,
       message: err instanceof Error ? err.message : "Receiver worker failed",
     };
-    self.postMessage(res);
+    workerSelf.postMessage(res);
   }
 };

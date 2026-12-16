@@ -1,7 +1,6 @@
-// High-throughput, memory-safe file receiver and sender hash worker helpers.
-// Uses a Dedicated Web Worker with OPFS FileSystemSyncAccessHandle (supported on iOS Safari 15.2+,
-// macOS Safari, Chrome, Firefox) + 2-4 MB write batching + off-main-thread StreamingSha256,
-// with automatic graceful fallback to main-thread OPFS / memory if Web Workers are unavailable.
+// High-throughput, memory-safe file receiver and sender hash worker helpers (v1.2).
+// Combines contiguous offset batching (2-4 MB), random-access OPFS FileSystemSyncAccessHandle
+// in a Dedicated Web Worker, off-main-thread StreamingSha256, and truthful queue telemetry.
 
 import { StreamingSha256 } from "./sha256";
 import type { StorageEngineMode } from "./types";
@@ -75,7 +74,6 @@ export class SenderHashSession {
 
   updateBlock(blockBuffer: ArrayBuffer): void {
     if (this.worker) {
-      // Slice a clean copy to transfer zero-copy to the Worker while main thread sends chunks
       const copy = blockBuffer.slice(0);
       this.worker.postMessage({ type: "update", buffer: copy }, [copy]);
     } else {
@@ -111,13 +109,20 @@ export class SenderHashSession {
 }
 
 // ============================================================================
-// 2. RECEIVER BATCHED OPFS + SHA-256 WORKER PIPELINE
+// 2. RECEIVER CONTIGUOUS-BATCHING + RANDOM-ACCESS OPFS WORKER PIPELINE
 // ============================================================================
 
 export interface ReceiverFinalizeResult {
   verified: boolean;
   sha256: string;
   mode: StorageEngineMode;
+}
+
+export interface ReceiverPipelineStats {
+  flushCount: number;
+  queueDepth: number;
+  peakQueueDepth: number;
+  outOfOrderChunks: number;
 }
 
 type PendingWorkerCall = {
@@ -132,15 +137,25 @@ export class BatchedFileReceiver {
   private readonly writeBatchBytes: number;
   private readonly isSafari: boolean;
 
-  // Main-thread write staging buffer (eliminates per-chunk IPC & GC churn)
+  // Contiguous staging buffer (batches sequential chunks into 2-4 MB zero-copy Worker flushes)
   private staging: Uint8Array;
-  private stagingOffset = 0;
+  private stagingStartOffset = 0;
+  private stagingLen = 0;
+  private lastExpectedNextOffset = 0;
   private inFlightWrites: Promise<void>[] = [];
 
-  // Fallback main-thread sink (only used when Worker is unavailable)
+  // Truthful receiver telemetry
+  private flushCount = 0;
+  private activeQueueDepth = 0;
+  private peakQueueDepth = 0;
+  private outOfOrderChunks = 0;
+
+  // Fallback main-thread sink (only used when Web Worker is unavailable)
   private fallbackMode: StorageEngineMode = "memory";
   private fallbackOpfsName?: string;
   private fallbackWritable?: FileSystemWritableFileStream;
+  private fallbackReorder = new Map<number, Uint8Array>();
+  private fallbackNextOffset = 0;
   private fallbackChunks: ArrayBuffer[] = [];
   private fallbackHasher: StreamingSha256 | null = null;
 
@@ -184,8 +199,19 @@ export class BatchedFileReceiver {
     this.hashEngine = "main-thread";
   }
 
+  getStats(): ReceiverPipelineStats {
+    return {
+      flushCount: this.flushCount,
+      queueDepth: this.activeQueueDepth,
+      peakQueueDepth: this.peakQueueDepth,
+      outOfOrderChunks: this.outOfOrderChunks,
+    };
+  }
+
   async openFile(fileId: string, expectedSize: number): Promise<StorageEngineMode> {
-    this.stagingOffset = 0;
+    this.stagingStartOffset = 0;
+    this.stagingLen = 0;
+    this.lastExpectedNextOffset = 0;
     this.inFlightWrites = [];
     const memoryLimit = getSafeMemoryLimitBytes(this.isSafari);
 
@@ -203,6 +229,8 @@ export class BatchedFileReceiver {
     // Main-thread fallback
     await this.cleanupFallback(true);
     this.fallbackHasher = new StreamingSha256();
+    this.fallbackReorder.clear();
+    this.fallbackNextOffset = 0;
     this.fallbackChunks = [];
 
     if (
@@ -239,45 +267,88 @@ export class BatchedFileReceiver {
     return this.activeMode;
   }
 
-  pushChunk(chunk: Uint8Array): void {
+  /**
+   * Appends a received chunk at its exact file byteOffset.
+   * Contiguous chunks coalesce into 2-4 MB batches; out-of-order chunks flush cleanly
+   * and dispatch straight to their random-access disk offset without stalling the channel.
+   */
+  pushChunkAt(byteOffset: number, chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+
+    if (byteOffset !== this.lastExpectedNextOffset) {
+      this.outOfOrderChunks += 1;
+    }
+    this.lastExpectedNextOffset = byteOffset + chunk.byteLength;
+
+    // If current staging buffer has data and this chunk isn't contiguous with it, flush staging first
+    if (
+      this.stagingLen > 0 &&
+      byteOffset !== this.stagingStartOffset + this.stagingLen
+    ) {
+      this.flushStaging(false);
+    }
+
+    if (this.stagingLen === 0) {
+      this.stagingStartOffset = byteOffset;
+    }
+
     let offset = 0;
     while (offset < chunk.byteLength) {
-      const space = this.staging.byteLength - this.stagingOffset;
+      const space = this.staging.byteLength - this.stagingLen;
       const take = Math.min(space, chunk.byteLength - offset);
-      this.staging.set(chunk.subarray(offset, offset + take), this.stagingOffset);
-      this.stagingOffset += take;
+      this.staging.set(chunk.subarray(offset, offset + take), this.stagingLen);
+      this.stagingLen += take;
       offset += take;
 
-      if (this.stagingOffset === this.staging.byteLength) {
+      if (this.stagingLen === this.staging.byteLength) {
+        const nextStart = this.stagingStartOffset + this.stagingLen;
         this.flushStaging(true);
+        this.stagingStartOffset = nextStart;
       }
     }
   }
 
-  private flushStaging(allocateNext: boolean): void {
-    if (this.stagingOffset === 0) return;
+  private flushStaging(fullBuffer: boolean): void {
+    if (this.stagingLen === 0) return;
 
+    const batchOffset = this.stagingStartOffset;
     let payloadBuffer: ArrayBuffer;
-    if (this.stagingOffset === this.staging.byteLength) {
-      // Full staging buffer — transfer ownership zero-copy and allocate a fresh staging buffer
+
+    if (fullBuffer && this.stagingLen === this.staging.byteLength) {
       payloadBuffer = this.staging.buffer as ArrayBuffer;
-      if (allocateNext) {
-        this.staging = new Uint8Array(this.writeBatchBytes);
-      }
+      this.staging = new Uint8Array(this.writeBatchBytes);
     } else {
-      // Final partial batch — slice exact byte length
-      payloadBuffer = this.staging.slice(0, this.stagingOffset).buffer as ArrayBuffer;
+      payloadBuffer = this.staging.slice(0, this.stagingLen).buffer as ArrayBuffer;
     }
-    this.stagingOffset = 0;
+    this.stagingLen = 0;
+
+    this.flushCount += 1;
+    this.activeQueueDepth += 1;
+    if (this.activeQueueDepth > this.peakQueueDepth) {
+      this.peakQueueDepth = this.activeQueueDepth;
+    }
+
+    const doneTracker = () => {
+      this.activeQueueDepth = Math.max(0, this.activeQueueDepth - 1);
+    };
 
     if (this.worker) {
       const p = this.callWorker(
-        { type: "write", buffer: payloadBuffer },
+        { type: "write-at", byteOffset: batchOffset, buffer: payloadBuffer },
         [payloadBuffer]
-      ).then(() => undefined);
+      ).then(doneTracker, (err) => {
+        doneTracker();
+        throw err;
+      });
       this.inFlightWrites.push(p);
     } else {
-      const p = this.writeFallbackBatch(payloadBuffer);
+      const p = this.writeFallbackBatch(batchOffset, payloadBuffer).then(
+        doneTracker,
+        (err) => {
+          doneTracker();
+          throw err;
+        }
+      );
       this.inFlightWrites.push(p);
     }
   }
@@ -287,11 +358,10 @@ export class BatchedFileReceiver {
     fileName: string,
     mimeType: string
   ): Promise<ReceiverFinalizeResult> {
-    // Flush any remaining partial batch
     this.flushStaging(false);
-    // Reset staging for next file in multi-file transfers
     this.staging = new Uint8Array(this.writeBatchBytes);
-    this.stagingOffset = 0;
+    this.stagingLen = 0;
+    this.stagingStartOffset = 0;
 
     await Promise.all(this.inFlightWrites);
     this.inFlightWrites = [];
@@ -313,7 +383,12 @@ export class BatchedFileReceiver {
       }
 
       if (res.opfsFileName) {
-        await downloadFromOpfsAndScheduleCleanup(res.opfsFileName, fileName, mimeType, this.isSafari);
+        await downloadFromOpfsAndScheduleCleanup(
+          res.opfsFileName,
+          fileName,
+          mimeType,
+          this.isSafari
+        );
       } else if (res.memoryChunks) {
         const blob = new Blob(res.memoryChunks, {
           type: mimeType || "application/octet-stream",
@@ -325,6 +400,7 @@ export class BatchedFileReceiver {
     }
 
     // Main-thread fallback finalize
+    await this.drainFallbackReorder();
     const hasher = this.fallbackHasher;
     this.fallbackHasher = null;
     const actualSha256 = hasher ? hasher.digestHex() : "";
@@ -356,8 +432,9 @@ export class BatchedFileReceiver {
   }
 
   async abort(): Promise<void> {
-    this.stagingOffset = 0;
+    this.stagingLen = 0;
     this.inFlightWrites = [];
+    this.activeQueueDepth = 0;
     if (this.worker) {
       try {
         await this.callWorker({ type: "abort" });
@@ -370,8 +447,9 @@ export class BatchedFileReceiver {
   }
 
   destroy(): void {
-    this.stagingOffset = 0;
+    this.stagingLen = 0;
     this.inFlightWrites = [];
+    this.activeQueueDepth = 0;
     for (const call of this.pending.values()) {
       call.reject(new Error("Receiver destroyed"));
     }
@@ -398,15 +476,24 @@ export class BatchedFileReceiver {
     });
   }
 
-  private async writeFallbackBatch(buffer: ArrayBuffer): Promise<void> {
-    const bytes = new Uint8Array(buffer);
-    if (this.fallbackHasher) {
-      this.fallbackHasher.update(bytes);
-    }
-    if (this.fallbackMode === "opfs-writable" && this.fallbackWritable) {
-      await this.fallbackWritable.write(bytes);
-    } else {
-      this.fallbackChunks.push(buffer);
+  private async writeFallbackBatch(byteOffset: number, buffer: ArrayBuffer): Promise<void> {
+    this.fallbackReorder.set(byteOffset, new Uint8Array(buffer));
+    await this.drainFallbackReorder();
+  }
+
+  private async drainFallbackReorder(): Promise<void> {
+    while (this.fallbackReorder.has(this.fallbackNextOffset)) {
+      const bytes = this.fallbackReorder.get(this.fallbackNextOffset)!;
+      this.fallbackReorder.delete(this.fallbackNextOffset);
+      if (this.fallbackHasher) {
+        this.fallbackHasher.update(bytes);
+      }
+      if (this.fallbackMode === "opfs-writable" && this.fallbackWritable) {
+        await this.fallbackWritable.write(bytes as unknown as BufferSource);
+      } else {
+        this.fallbackChunks.push(bytes.buffer as ArrayBuffer);
+      }
+      this.fallbackNextOffset += bytes.byteLength;
     }
   }
 
@@ -428,6 +515,7 @@ export class BatchedFileReceiver {
       }
       this.fallbackOpfsName = undefined;
     }
+    this.fallbackReorder.clear();
     this.fallbackChunks = [];
     this.fallbackHasher = null;
   }
@@ -449,7 +537,6 @@ async function downloadFromOpfsAndScheduleCleanup(
   const typedBlob =
     mimeType && file.type !== mimeType ? new Blob([file], { type: mimeType }) : file;
   enqueueBrowserDownload(typedBlob, downloadFileName, isSafari);
-  // Keep OPFS entry alive long enough for iOS Safari's download sheet to copy bytes
   setTimeout(() => {
     root.removeEntry(opfsFileName).catch(() => undefined);
   }, 120_000);
@@ -465,7 +552,6 @@ export function enqueueBrowserDownload(
   downloadChain = downloadChain.then(async () => {
     triggerBrowserDownload(blob, fileName);
     if (isSafari) {
-      // Gentle spacing prevents iOS Safari from coalescing/dropping rapid multi-file downloads
       await new Promise((r) => setTimeout(r, 350));
     }
   });

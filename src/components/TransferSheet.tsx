@@ -265,7 +265,15 @@ export function TransferSheet({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[#757F8E]">Adaptive chunk</dt>
+                  <dt className="text-[#757F8E]">Data channels</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                    {diag.dataChannelCount} {diag.unorderedData ? "unordered" : "ordered"} + ctrl
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[#757F8E]">
+                    {transfer.direction === "sending" ? "Send chunk" : "Recv chunk"}
+                  </dt>
                   <dd className="mt-0.5 font-medium text-[#F5F7FA]">
                     {formatBytes(diag.activeChunkBytes)}
                     {diag.sctpMaxMessageBytes
@@ -273,22 +281,43 @@ export function TransferSheet({
                       : ""}
                   </dd>
                 </div>
-                <div>
-                  <dt className="text-[#757F8E]">Buffer &amp; pauses</dt>
-                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
-                    {formatBytes(diag.highWatermarkBytes)} ({diag.backpressurePauses} waits)
-                  </dd>
-                </div>
+                {transfer.direction === "sending" ? (
+                  <div>
+                    <dt className="text-[#757F8E]">Send buffer</dt>
+                    <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                      {formatBytes(diag.highWatermarkBytes)} ({diag.backpressurePauses} waits
+                      {diag.avgBackpressureWaitMs > 0
+                        ? `, ${diag.avgBackpressureWaitMs} ms avg`
+                        : ""}
+                      )
+                    </dd>
+                  </div>
+                ) : (
+                  <div>
+                    <dt className="text-[#757F8E]">Sender buffer</dt>
+                    <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                      {diag.senderHighWatermarkBytes !== undefined
+                        ? `${formatBytes(diag.senderHighWatermarkBytes)} (${diag.senderBackpressurePauses ?? 0} waits)`
+                        : "Syncing with sender"}
+                    </dd>
+                  </div>
+                )}
                 <div>
                   <dt className="text-[#757F8E]">SHA-256 engine</dt>
                   <dd className="mt-0.5 font-medium text-[#F5F7FA]">
                     {diag.hashEngine === "web-worker" ? "Web Worker" : "Main thread"}
                   </dd>
                 </div>
-                <div>
+                <div className="col-span-2">
                   <dt className="text-[#757F8E]">I/O pipeline</dt>
                   <dd className="mt-0.5 font-medium text-[#F5F7FA]">
                     {formatStorageEngine(diag.storageEngine)}
+                    {transfer.direction === "receiving" &&
+                      ` (${diag.receiverFlushes} flushes, peak queue ${diag.receiverPeakQueueDepth}${
+                        diag.outOfOrderChunks > 0
+                          ? `, ${diag.outOfOrderChunks} reordered`
+                          : ""
+                      })`}
                   </dd>
                 </div>
               </dl>

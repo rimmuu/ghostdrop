@@ -52,9 +52,21 @@ export interface TransferDiagnostics {
   protocol: string;
   rttMs: number | null;
   sctpMaxMessageBytes: number | null;
+  dataChannelCount: number;
+  unorderedData: boolean;
   activeChunkBytes: number;
   highWatermarkBytes: number;
   backpressurePauses: number;
+  avgBackpressureWaitMs: number;
+  // Receiver-side truthful pipeline metrics
+  receiverFlushes: number;
+  receiverQueueDepth: number;
+  receiverPeakQueueDepth: number;
+  outOfOrderChunks: number;
+  // Optional live sender metrics mirrored to receiver over control channel
+  senderChunkBytes?: number;
+  senderHighWatermarkBytes?: number;
+  senderBackpressurePauses?: number;
   hashEngine: "web-worker" | "main-thread";
   storageEngine: StorageEngineMode | "stream-slice";
 }
