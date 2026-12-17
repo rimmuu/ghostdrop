@@ -39,6 +39,7 @@ export function GhostDropShell() {
     declineOffer,
     cancelTransfer,
     dismissTransfer,
+    retryTransfer,
     runLocalBenchmark,
     runPeerBenchmark,
     acceptBenchmarkOffer,
@@ -158,8 +159,11 @@ export function GhostDropShell() {
       {activeTransfer && (
         <TransferSheet
           transfer={activeTransfer}
+          isIOS={profile.isIOS}
+          isSafari={profile.isSafari}
           onCancel={() => void cancelTransfer()}
           onDismiss={dismissTransfer}
+          onRetry={() => void retryTransfer()}
         />
       )}
 

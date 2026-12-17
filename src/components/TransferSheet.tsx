@@ -1,25 +1,54 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertCircle,
   ArrowDownLeft,
   ArrowUpRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Download,
+  File,
+  FileArchive,
+  FileText,
+  Film,
+  FolderDown,
   HardDrive,
+  Image as ImageIcon,
+  Images,
+  Music,
+  Play,
+  RefreshCw,
   ShieldCheck,
   X,
 } from "lucide-react";
-import type { ActiveTransfer, TransferDiagnostics } from "@/lib/types";
+import type {
+  ActiveTransfer,
+  ConnectionStrategy,
+  ReceivedFileRecord,
+  TransferDiagnostics,
+} from "@/lib/types";
 import { formatBytes, formatDuration, formatEta, formatSpeed } from "@/lib/format";
+import {
+  detectBatchSaveCapabilities,
+  downloadBatchAsZip,
+  saveBatchToFiles,
+  saveBatchToPhotosViaShare,
+  type BatchSaveOutcome,
+  type BatchSaveProgress,
+} from "@/lib/batchSave";
+import { triggerBrowserDownload } from "@/lib/storage";
 
 interface TransferSheetProps {
   transfer: ActiveTransfer;
+  isIOS: boolean;
+  isSafari: boolean;
   onCancel: () => void;
   onDismiss: () => void;
+  onRetry: () => void;
 }
 
 function formatStorageEngine(engine: TransferDiagnostics["storageEngine"]): string {
@@ -35,18 +64,132 @@ function formatStorageEngine(engine: TransferDiagnostics["storageEngine"]): stri
   }
 }
 
+function formatConnectionStrategy(strategy?: ConnectionStrategy): string {
+  switch (strategy) {
+    case "reused-local":
+      return "Reused verified local link";
+    case "fresh-host-only":
+      return "Fresh host-only LAN";
+    case "fresh-stun-direct":
+      return "STUN direct";
+    default:
+      return "Direct P2P";
+  }
+}
+
+function MediaThumbnail({ record }: { record: ReceivedFileRecord }) {
+  if (record.thumbnailUrl) {
+    return (
+      <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-[10px] bg-[#161B24]">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={record.thumbnailUrl}
+          alt=""
+          className="h-full w-full object-cover"
+          loading="lazy"
+        />
+        {record.mediaKind === "video" && (
+          <span className="absolute right-0.5 bottom-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/75 text-white">
+            <Play className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  const iconCls = "h-4 w-4 text-[#2E95FF]";
+  const IconEl =
+    record.mediaKind === "image" ? (
+      <ImageIcon className={iconCls} aria-hidden="true" />
+    ) : record.mediaKind === "video" ? (
+      <Film className={iconCls} aria-hidden="true" />
+    ) : record.mediaKind === "audio" ? (
+      <Music className={iconCls} aria-hidden="true" />
+    ) : record.mediaKind === "archive" ? (
+      <FileArchive className={iconCls} aria-hidden="true" />
+    ) : record.mediaKind === "document" ? (
+      <FileText className={iconCls} aria-hidden="true" />
+    ) : (
+      <File className={iconCls} aria-hidden="true" />
+    );
+
+  return (
+    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-[#161B24]">
+      {IconEl}
+    </div>
+  );
+}
+
 export function TransferSheet({
   transfer,
+  isIOS,
+  isSafari,
   onCancel,
   onDismiss,
+  onRetry,
 }: TransferSheetProps) {
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [saveProgress, setSaveProgress] = useState<BatchSaveProgress | null>(null);
+  const [saveOutcome, setSaveOutcome] = useState<BatchSaveOutcome | null>(null);
+  const [knownFileIds, setKnownFileIds] = useState<Set<string>>(new Set());
+
+  const receivedFiles = useMemo(
+    () => transfer.receivedFiles ?? [],
+    [transfer.receivedFiles]
+  );
+
+  // Reset batch selection cleanly when a new transfer starts
+  useEffect(() => {
+    setSelectedIds(new Set());
+    setKnownFileIds(new Set());
+    setSaveProgress(null);
+    setSaveOutcome(null);
+  }, [transfer.transferId]);
+
+  // Auto-select newly verified received files by default
+  useEffect(() => {
+    if (receivedFiles.length === 0) return;
+    let changed = false;
+    const nextKnown = new Set(knownFileIds);
+    const nextSelected = new Set(selectedIds);
+    for (const r of receivedFiles) {
+      if (!nextKnown.has(r.id)) {
+        nextKnown.add(r.id);
+        nextSelected.add(r.id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      setKnownFileIds(nextKnown);
+      setSelectedIds(nextSelected);
+    }
+  }, [receivedFiles, knownFileIds, selectedIds]);
+
+  const selectedRecords = useMemo(
+    () => receivedFiles.filter((r) => selectedIds.has(r.id)),
+    [receivedFiles, selectedIds]
+  );
+
+  const capabilities = useMemo(
+    () => detectBatchSaveCapabilities(selectedRecords, isIOS),
+    [selectedRecords, isIOS]
+  );
 
   const isFinished =
     transfer.status === "completed" ||
     transfer.status === "declined" ||
     transfer.status === "cancelled" ||
     transfer.status === "error";
+
+  const showBatchSave =
+    transfer.direction === "receiving" &&
+    transfer.status === "completed" &&
+    receivedFiles.length > 0;
+
+  const isBusySaving = saveProgress !== null;
+  const allSelected =
+    receivedFiles.length > 0 && selectedRecords.length === receivedFiles.length;
 
   const progress =
     transfer.totalBytes > 0
@@ -70,7 +213,7 @@ export function TransferSheet({
       case "completed":
         return transfer.direction === "sending"
           ? `Sent to ${transfer.peerName}`
-          : `Saved from ${transfer.peerName}`;
+          : `Received from ${transfer.peerName}`;
       case "declined":
         return `${transfer.peerName} declined`;
       case "cancelled":
@@ -85,13 +228,87 @@ export function TransferSheet({
 
   const diag = transfer.diagnostics;
 
+  const toggleSelectFile = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(receivedFiles.map((r) => r.id)));
+    }
+  };
+
+  // CRITICAL for iOS Safari: invoke navigator.share() synchronously inside click handler
+  const handleSavePhotos = () => {
+    if (isBusySaving || selectedRecords.length === 0) return;
+    setSaveOutcome(null);
+    const promise = saveBatchToPhotosViaShare(selectedRecords);
+    void promise.then((outcome) => {
+      setSaveOutcome(outcome);
+    });
+  };
+
+  const handleSaveFiles = () => {
+    if (isBusySaving || selectedRecords.length === 0) return;
+    setSaveOutcome(null);
+    const promise = saveBatchToFiles(selectedRecords, {
+      isIOS,
+      isSafari,
+      onProgress: (p) => setSaveProgress(p),
+    });
+    void promise.then((outcome) => {
+      setSaveProgress(null);
+      setSaveOutcome(outcome);
+    });
+  };
+
+  const handleDownloadZip = async () => {
+    if (isBusySaving || selectedRecords.length === 0) return;
+    setSaveOutcome(null);
+    setSaveProgress({ action: "zip", label: "Preparing ZIP archive", percent: 2 });
+    const outcome = await downloadBatchAsZip(selectedRecords, (p) => setSaveProgress(p));
+    setSaveProgress(null);
+    setSaveOutcome(outcome);
+  };
+
+  const handleSingleDownload = (record: ReceivedFileRecord) => {
+    triggerBrowserDownload(record.file, record.name);
+    setSaveOutcome({
+      status: "saved",
+      message: `Downloading ${record.name}`,
+    });
+  };
+
+  const photosLabel =
+    allSelected && capabilities.eligibleMediaCount === receivedFiles.length
+      ? "Save All to Photos"
+      : `Save ${capabilities.eligibleMediaCount} to Photos`;
+
+  const filesLabel = allSelected
+    ? "Save All to Files"
+    : `Save ${selectedRecords.length} to Files`;
+
+  const zipLabel = allSelected
+    ? "Download All as ZIP"
+    : `Download ${selectedRecords.length} as ZIP`;
+
   return (
     <section
       aria-label="Active file transfer"
       aria-live="polite"
-      className="animate-sheet-enter fixed inset-x-0 bottom-0 z-40 mx-auto w-full px-3 pb-3 sm:bottom-5 sm:max-w-[468px] sm:px-0"
+      className="animate-sheet-enter fixed inset-x-0 bottom-0 z-40 mx-auto w-full px-3 pb-3 sm:bottom-5 sm:max-w-[488px] sm:px-0"
     >
-      <div className="safe-sheet-bottom max-h-[82dvh] overflow-y-auto overscroll-contain rounded-[24px] border border-[#1F242D] bg-[#0B0E14] p-4 shadow-[0_20px_60px_rgba(0,0,0,0.85)] sm:p-5">
+      <div className="safe-sheet-bottom max-h-[84dvh] overflow-y-auto overscroll-contain rounded-[24px] border border-[#1F242D] bg-[#0B0E14] p-4 shadow-[0_20px_60px_rgba(0,0,0,0.85)] sm:p-5">
         {/* Header */}
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
@@ -130,7 +347,7 @@ export function TransferSheet({
               type="button"
               onClick={onDismiss}
               aria-label="Close transfer summary"
-              className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#8E97A4] transition-colors duration-150 hover:bg-[#161B24] hover:text-[#F5F7FA]"
+              className="-mr-1.5 flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#8E97A4] transition-colors duration-150 hover:bg-[#161B24] hover:text-[#F5F7FA]"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -165,7 +382,11 @@ export function TransferSheet({
                     ? "Awaiting confirmation on recipient device"
                     : transfer.status === "verifying"
                       ? "Checking SHA-256 checksum"
-                      : "Negotiating encrypted direct channel"}
+                      : diag?.connectionStrategy === "reused-local"
+                        ? "Opening verified local link"
+                        : diag?.connectionStrategy === "fresh-host-only"
+                          ? "Connecting over local Wi-Fi"
+                          : "Negotiating direct peer channel"}
               </span>
               {transfer.status === "transferring" && (
                 <span className="shrink-0 font-semibold text-[#F5F7FA]">
@@ -186,21 +407,23 @@ export function TransferSheet({
           </div>
         )}
 
-        {/* Per-file SHA-256 Verified Summary + Average/Peak Speed */}
+        {/* Completed Summary */}
         {transfer.status === "completed" && (
-          <div className="mt-3 space-y-2">
+          <div className="mt-3 space-y-3">
             <div className="flex items-center justify-between rounded-[14px] border border-[#30D158]/25 bg-[#30D158]/8 px-3.5 py-2.5 text-[13px] text-[#30D158]">
               <span className="inline-flex items-center gap-2 font-medium">
                 <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
                 SHA-256 integrity verified
               </span>
-              <button
-                type="button"
-                onClick={onDismiss}
-                className="cursor-pointer font-semibold text-[#F5F7FA] hover:underline"
-              >
-                Done
-              </button>
+              {!showBatchSave && (
+                <button
+                  type="button"
+                  onClick={onDismiss}
+                  className="cursor-pointer font-semibold text-[#F5F7FA] hover:underline"
+                >
+                  Done
+                </button>
+              )}
             </div>
 
             {transfer.averageBytesPerSecond > 0 && (
@@ -210,14 +433,208 @@ export function TransferSheet({
                 <span>{formatDuration(transfer.elapsedMs)}</span>
               </div>
             )}
+
+            {/* Universal Batch Save Tray (Receiver) */}
+            {showBatchSave && (
+              <div className="space-y-2.5 pt-0.5">
+                {/* Selection Header */}
+                <div className="flex items-center justify-between gap-2 px-0.5 text-[12.5px]">
+                  <span className="tabular-nums text-[#8E97A4]">
+                    {selectedRecords.length} of {receivedFiles.length} selected (
+                    {formatBytes(capabilities.totalSelectedBytes)})
+                  </span>
+                  {receivedFiles.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={toggleSelectAll}
+                      className="min-h-[34px] cursor-pointer px-1.5 font-medium text-[#2E95FF] transition-colors hover:text-[#66B2FF]"
+                    >
+                      {allSelected ? "Deselect all" : "Select all"}
+                    </button>
+                  )}
+                </div>
+
+                {/* Received File List with Thumbnails & Checkboxes */}
+                <ul className="max-h-[212px] divide-y divide-[#1A1F28] overflow-y-auto overscroll-contain rounded-[14px] bg-[#12161E]">
+                  {receivedFiles.map((record) => {
+                    const checked = selectedIds.has(record.id);
+                    return (
+                      <li
+                        key={record.id}
+                        className="flex min-h-[54px] items-center gap-2.5 px-3 py-2"
+                      >
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          aria-label={`Select ${record.name}`}
+                          onClick={() => toggleSelectFile(record.id)}
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+                        >
+                          <span
+                            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-colors duration-150 ${
+                              checked
+                                ? "border-[#0066E6] bg-[#0066E6] text-white"
+                                : "border-[#343E4F] bg-transparent text-transparent"
+                            }`}
+                          >
+                            <Check className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
+                          </span>
+                          <MediaThumbnail record={record} />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-[13.5px] font-medium text-[#F5F7FA]">
+                              {record.name}
+                            </p>
+                            <p className="tabular-nums text-[11.5px] text-[#8E97A4]">
+                              {formatBytes(record.size)}
+                              {record.autoDownloaded ? " · Downloaded" : ""}
+                            </p>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleSingleDownload(record)}
+                          aria-label={`Download ${record.name}`}
+                          className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#8E97A4] transition-colors hover:bg-[#1A2130] hover:text-[#F5F7FA]"
+                        >
+                          <Download className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+
+                {/* Live Save / ZIP Progress */}
+                {saveProgress && (
+                  <div className="rounded-[12px] bg-[#12161E] px-3 py-2.5">
+                    <div className="tabular-nums flex items-center justify-between gap-2 text-[12px]">
+                      <span className="truncate text-[#F5F7FA]">{saveProgress.label}</span>
+                      <span className="shrink-0 font-semibold text-[#2E95FF]">
+                        {saveProgress.percent}%
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#1F242D]">
+                      <div
+                        className="h-full rounded-full bg-[#2E95FF] transition-[width] duration-150"
+                        style={{ width: `${Math.max(4, saveProgress.percent)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Honest Save Status / Error Feedback */}
+                {saveOutcome && (
+                  <p
+                    className={`rounded-[12px] px-3 py-2 text-[12px] leading-relaxed ${
+                      saveOutcome.status === "error"
+                        ? "bg-[#FF453A]/12 text-[#FF9B95]"
+                        : saveOutcome.status === "unsupported"
+                          ? "bg-[#FF9F0A]/12 text-[#FFD080]"
+                          : "bg-[#12161E] text-[#C7D0DC]"
+                    }`}
+                  >
+                    {saveOutcome.message}
+                  </p>
+                )}
+
+                {capabilities.largeMobileShareWarning && capabilities.canShareMediaToPhotos && (
+                  <p className="px-1 text-[11.5px] text-[#8E97A4]">
+                    Large batch on iOS: if the share sheet fails, use Download as ZIP or save in
+                    smaller selections.
+                  </p>
+                )}
+
+                {/* Batch Action Buttons */}
+                <div className="space-y-2 pt-0.5">
+                  {capabilities.canShareMediaToPhotos && capabilities.eligibleMediaCount > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isBusySaving || selectedRecords.length === 0}
+                        onClick={handleSavePhotos}
+                        className="inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#0066E6] px-4 text-[14px] font-semibold text-white transition-colors duration-150 hover:bg-[#0074FF] active:scale-[0.98] disabled:opacity-45"
+                      >
+                        <Images className="h-4 w-4" aria-hidden="true" />
+                        <span>{photosLabel}</span>
+                      </button>
+                      <p className="px-1 text-center text-[11.5px] text-[#757F8E]">
+                        Opens your system share sheet — tap Save Images or Save Video
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={isBusySaving || selectedRecords.length === 0}
+                          onClick={handleSaveFiles}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[#161B24] px-3 text-[13px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:bg-[#1E2532] disabled:opacity-45"
+                        >
+                          <FolderDown className="h-3.5 w-3.5 text-[#2E95FF]" aria-hidden="true" />
+                          <span className="truncate">{filesLabel}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusySaving || selectedRecords.length === 0}
+                          onClick={() => void handleDownloadZip()}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[#161B24] px-3 text-[13px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:bg-[#1E2532] disabled:opacity-45"
+                        >
+                          <FileArchive className="h-3.5 w-3.5 text-[#2E95FF]" aria-hidden="true" />
+                          <span className="truncate">{zipLabel}</span>
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <button
+                          type="button"
+                          disabled={isBusySaving || selectedRecords.length === 0}
+                          onClick={handleSaveFiles}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-full bg-[#0066E6] px-4 text-[13.5px] font-semibold text-white transition-colors duration-150 hover:bg-[#0074FF] active:scale-[0.98] disabled:opacity-45"
+                        >
+                          <FolderDown className="h-4 w-4" aria-hidden="true" />
+                          <span className="truncate">{filesLabel}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusySaving || selectedRecords.length === 0}
+                          onClick={() => void handleDownloadZip()}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-full bg-[#161B24] px-4 text-[13.5px] font-medium text-[#F5F7FA] transition-colors duration-150 hover:bg-[#1E2532] disabled:opacity-45"
+                        >
+                          <FileArchive className="h-4 w-4 text-[#2E95FF]" aria-hidden="true" />
+                          <span className="truncate">{zipLabel}</span>
+                        </button>
+                      </div>
+                      {capabilities.eligibleMediaCount > 0 && (
+                        <p className="px-1 text-center text-[11.5px] text-[#757F8E]">
+                          Direct Photos save requires mobile share sheet support — save to Files or
+                          download as ZIP.
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Clear Honest Error Message */}
+        {/* Clear Honest Error Message + 1-Tap Retry */}
         {transfer.status === "error" && transfer.errorMessage && (
-          <p className="mt-3 rounded-[14px] border border-[#FF453A]/30 bg-[#FF453A]/10 px-3.5 py-2.5 text-[13px] leading-relaxed text-[#F5F7FA]">
-            {transfer.errorMessage}
-          </p>
+          <div className="mt-3 space-y-2.5">
+            <p className="rounded-[14px] border border-[#FF453A]/30 bg-[#FF453A]/10 px-3.5 py-2.5 text-[13px] leading-relaxed text-[#F5F7FA]">
+              {transfer.errorMessage}
+            </p>
+            {transfer.canRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#0066E6] px-4 text-[14px] font-semibold text-white transition-colors duration-150 hover:bg-[#0074FF] active:scale-[0.98]"
+              >
+                <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                <span>Retry transfer</span>
+              </button>
+            )}
+          </div>
         )}
 
         {/* Collapsible Connection & Performance Diagnostics */}
@@ -260,6 +677,12 @@ export function TransferSheet({
                     {transfer.direction === "sending" && diag.receiverMeasuredBps
                       ? ` (peer recv ${formatSpeed(diag.receiverMeasuredBps)})`
                       : ""}
+                  </dd>
+                </div>
+                <div className="col-span-2">
+                  <dt className="text-[#757F8E]">Connection path</dt>
+                  <dd className="mt-0.5 font-medium text-[#F5F7FA]">
+                    {formatConnectionStrategy(diag.connectionStrategy)}
                   </dd>
                 </div>
                 <div>

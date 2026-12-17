@@ -32,8 +32,19 @@ import {
   isPublicUnicastIpv4,
   parseIceCandidateLine,
 } from "../signaling";
-import { classifyIcePairLocality } from "../webrtc";
+import { classifyIcePairLocality, chooseConnectionTiers } from "../webrtc";
 import { deduplicateDiscoveredPeers } from "../useGhostDrop";
+import {
+  buildStreamingZipBlob,
+  crc32Bytes,
+  deduplicateZipEntryName,
+  sanitizeZipEntryName,
+} from "../zip";
+import {
+  buildZipArchiveFileName,
+  inferAccurateMimeType,
+  isPhotoLibraryEligible,
+} from "../batchSave";
 import type { PeerDevice } from "../types";
 
 describe("StreamingSha256", () => {
@@ -420,5 +431,86 @@ describe("v1.4 Universal Hotspot discovery, symmetric ICE locality & deduplicati
     expect(merged).toHaveLength(1);
     expect(merged[0].id).toBe("bridge-1");
     expect(merged[0].lanStatus).toBe("verified");
+  });
+});
+
+describe("v1.4.1 Hotspot 3-tier link reuse & Universal Batch Save", () => {
+  it("selects 3-tier connection priority cleanly (reused local -> fresh host-only -> STUN direct)", () => {
+    expect(chooseConnectionTiers(true, true)).toEqual([
+      "reused-local",
+      "fresh-host-only",
+      "fresh-stun-direct",
+    ]);
+    expect(chooseConnectionTiers(true, false)).toEqual([
+      "fresh-host-only",
+      "fresh-stun-direct",
+    ]);
+    expect(chooseConnectionTiers(false, false)).toEqual(["fresh-stun-direct"]);
+  });
+
+  it("computes standard IEEE CRC-32 and sanitizes/deduplicates ZIP entry filenames safely", () => {
+    const vector = new TextEncoder().encode("123456789");
+    expect(crc32Bytes(vector)).toBe(0xcbf43926);
+
+    expect(sanitizeZipEntryName("../../secret/IMG_001.HEIC")).toBe("secret_IMG_001.HEIC");
+    const used = new Set<string>();
+    expect(deduplicateZipEntryName("IMG_001.HEIC", used)).toBe("IMG_001.HEIC");
+    expect(deduplicateZipEntryName("IMG_001.HEIC", used)).toBe("IMG_001 (1).HEIC");
+    expect(deduplicateZipEntryName("img_001.heic", used)).toBe("img_001 (2).heic");
+  });
+
+  it("builds a valid PKZIP Store archive preserving exact bytes, UTF-8 names, and CRC-32", async () => {
+    const payloadA = crypto.randomBytes(128 * 1024 + 37);
+    const payloadB = new TextEncoder().encode("GhostDrop UTF-8 archive test — Bali 2026");
+
+    const zipBlob = await buildStreamingZipBlob([
+      { name: "IMG_1001.HEIC", file: new Blob([payloadA]), lastModified: 1735689600000 },
+      { name: "IMG_1001.HEIC", file: new Blob([payloadB]), lastModified: 1735689600000 },
+    ]);
+
+    const buf = new Uint8Array(await zipBlob.arrayBuffer());
+    const view = new DataView(buf.buffer);
+
+    // Entry 1 local header
+    expect(view.getUint32(0, true)).toBe(0x04034b50);
+    expect(view.getUint16(6, true)).toBe(0x0800); // UTF-8 flag
+    expect(view.getUint16(8, true)).toBe(0); // Store (Method 0)
+    expect(view.getUint32(14, true)).toBe(crc32Bytes(payloadA));
+    expect(view.getUint32(18, true)).toBe(payloadA.byteLength);
+    const name1Len = view.getUint16(26, true);
+    const name1 = new TextDecoder().decode(buf.subarray(30, 30 + name1Len));
+    expect(name1).toBe("IMG_1001.HEIC");
+    const data1Start = 30 + name1Len;
+    const data1 = buf.subarray(data1Start, data1Start + payloadA.byteLength);
+    expect(Buffer.compare(Buffer.from(data1), payloadA)).toBe(0);
+
+    // Entry 2 local header (deduplicated filename)
+    const entry2Off = data1Start + payloadA.byteLength;
+    expect(view.getUint32(entry2Off, true)).toBe(0x04034b50);
+    expect(view.getUint32(entry2Off + 14, true)).toBe(crc32Bytes(payloadB));
+    const name2Len = view.getUint16(entry2Off + 26, true);
+    const name2 = new TextDecoder().decode(
+      buf.subarray(entry2Off + 30, entry2Off + 30 + name2Len)
+    );
+    expect(name2).toBe("IMG_1001 (1).HEIC");
+
+    // End of Central Directory signature at tail - 22
+    const eocdOff = buf.byteLength - 22;
+    expect(view.getUint32(eocdOff, true)).toBe(0x06054b50);
+    expect(view.getUint16(eocdOff + 10, true)).toBe(2);
+  });
+
+  it("infers accurate media MIME types and identifies Photos-eligible items honestly", () => {
+    expect(inferAccurateMimeType("IMG_2026.HEIC", "application/octet-stream")).toBe("image/heic");
+    expect(inferAccurateMimeType("clip.MOV", "")).toBe("video/quicktime");
+    expect(inferAccurateMimeType("photo.jpg", "image/jpeg")).toBe("image/jpeg");
+
+    expect(isPhotoLibraryEligible({ name: "IMG_2026.HEIC", mimeType: "application/octet-stream" })).toBe(true);
+    expect(isPhotoLibraryEligible({ name: "clip.MOV", mimeType: "" })).toBe(true);
+    expect(isPhotoLibraryEligible({ name: "report.pdf", mimeType: "application/pdf" })).toBe(false);
+    expect(isPhotoLibraryEligible({ name: "movie.mkv", mimeType: "video/x-matroska" })).toBe(false);
+    expect(buildZipArchiveFileName(new Date(2026, 11, 17, 19, 45))).toBe(
+      "GhostDrop-20261217-1945.zip"
+    );
   });
 });

@@ -2,8 +2,10 @@
 // Combines contiguous offset batching (2-4 MB), random-access OPFS FileSystemSyncAccessHandle
 // in a Dedicated Web Worker, off-main-thread StreamingSha256, and truthful queue telemetry.
 
+import { classifyFileKind } from "./format";
+import { inferAccurateMimeType } from "./batchSave";
 import { StreamingSha256 } from "./sha256";
-import type { StorageEngineMode } from "./types";
+import type { ReceivedFileRecord, StorageEngineMode } from "./types";
 
 const SAFARI_MEMORY_FALLBACK_SOFT_LIMIT = 250 * 1024 * 1024; // 250 MB safety threshold
 
@@ -116,6 +118,7 @@ export interface ReceiverFinalizeResult {
   verified: boolean;
   sha256: string;
   mode: StorageEngineMode;
+  record?: ReceivedFileRecord;
 }
 
 export interface ReceiverPipelineStats {
@@ -358,6 +361,28 @@ export class BatchedFileReceiver {
     fileName: string,
     mimeType: string
   ): Promise<ReceiverFinalizeResult> {
+    return this.finalizeFile("file", expectedSha256, fileName, mimeType, {
+      autoDownload: true,
+      generateThumbnail: false,
+      scheduleAutoCleanup: true,
+    });
+  }
+
+  async finalizeFile(
+    fileId: string,
+    expectedSha256: string,
+    fileName: string,
+    mimeType: string,
+    options?: {
+      autoDownload?: boolean;
+      generateThumbnail?: boolean;
+      scheduleAutoCleanup?: boolean;
+    }
+  ): Promise<ReceiverFinalizeResult> {
+    const autoDownload = options?.autoDownload ?? false;
+    const generateThumbnail = options?.generateThumbnail ?? true;
+    const scheduleAutoCleanup = options?.scheduleAutoCleanup ?? false;
+
     this.flushStaging(false);
     this.staging = new Uint8Array(this.writeBatchBytes);
     this.stagingLen = 0;
@@ -365,6 +390,16 @@ export class BatchedFileReceiver {
 
     await Promise.all(this.inFlightWrites);
     this.inFlightWrites = [];
+
+    const safeName = fileName.replace(/[\\/:*?"<>|\u0000-\u001F]/g, "_") || "download";
+    const accurateMime = inferAccurateMimeType(safeName, mimeType);
+    const mediaKind = classifyFileKind(accurateMime, safeName);
+
+    let verified = false;
+    let actualSha256 = "";
+    let mode: StorageEngineMode = this.activeMode;
+    let opfsFileName: string | undefined;
+    let fileObj: File | null = null;
 
     if (this.worker) {
       const res = (await this.callWorker({
@@ -378,57 +413,107 @@ export class BatchedFileReceiver {
         memoryChunks?: ArrayBuffer[];
       };
 
-      if (!res.verified) {
-        return { verified: false, sha256: res.sha256, mode: res.mode };
+      verified = res.verified;
+      actualSha256 = res.sha256;
+      mode = res.mode;
+
+      if (!verified) {
+        return { verified: false, sha256: actualSha256, mode };
       }
 
       if (res.opfsFileName) {
-        await downloadFromOpfsAndScheduleCleanup(
-          res.opfsFileName,
-          fileName,
-          mimeType,
-          this.isSafari
-        );
-      } else if (res.memoryChunks) {
-        const blob = new Blob(res.memoryChunks, {
-          type: mimeType || "application/octet-stream",
+        opfsFileName = res.opfsFileName;
+        const root = await navigator.storage.getDirectory();
+        const handle = await root.getFileHandle(opfsFileName);
+        const diskFile = await handle.getFile();
+        // Lazy disk-backed File reference with accurate filename & MIME for synchronous Web Share API
+        fileObj = new File([diskFile], safeName, {
+          type: accurateMime,
+          lastModified: Date.now(),
         });
-        enqueueBrowserDownload(blob, fileName, this.isSafari);
+        if (scheduleAutoCleanup) {
+          const cleanupName = opfsFileName;
+          setTimeout(() => {
+            root.removeEntry(cleanupName).catch(() => undefined);
+          }, 120_000);
+        }
+      } else if (res.memoryChunks) {
+        fileObj = new File(res.memoryChunks, safeName, {
+          type: accurateMime,
+          lastModified: Date.now(),
+        });
+      }
+    } else {
+      // Main-thread fallback finalize
+      await this.drainFallbackReorder();
+      const hasher = this.fallbackHasher;
+      this.fallbackHasher = null;
+      actualSha256 = hasher ? hasher.digestHex() : "";
+      verified = actualSha256 === expectedSha256;
+      mode = this.fallbackMode;
+
+      if (this.fallbackWritable) {
+        await this.fallbackWritable.close();
+        this.fallbackWritable = undefined;
       }
 
-      return { verified: true, sha256: res.sha256, mode: res.mode };
+      if (!verified) {
+        await this.cleanupFallback(true);
+        return { verified: false, sha256: actualSha256, mode };
+      }
+
+      if (this.fallbackOpfsName) {
+        opfsFileName = this.fallbackOpfsName;
+        this.fallbackOpfsName = undefined;
+        const root = await navigator.storage.getDirectory();
+        const handle = await root.getFileHandle(opfsFileName);
+        const diskFile = await handle.getFile();
+        fileObj = new File([diskFile], safeName, {
+          type: accurateMime,
+          lastModified: Date.now(),
+        });
+        if (scheduleAutoCleanup) {
+          const cleanupName = opfsFileName;
+          setTimeout(() => {
+            root.removeEntry(cleanupName).catch(() => undefined);
+          }, 120_000);
+        }
+      } else {
+        fileObj = new File(this.fallbackChunks, safeName, {
+          type: accurateMime,
+          lastModified: Date.now(),
+        });
+        this.fallbackChunks = [];
+      }
     }
 
-    // Main-thread fallback finalize
-    await this.drainFallbackReorder();
-    const hasher = this.fallbackHasher;
-    this.fallbackHasher = null;
-    const actualSha256 = hasher ? hasher.digestHex() : "";
-    const verified = actualSha256 === expectedSha256;
-
-    if (this.fallbackWritable) {
-      await this.fallbackWritable.close();
-      this.fallbackWritable = undefined;
+    if (!fileObj) {
+      fileObj = new File([], safeName, { type: accurateMime, lastModified: Date.now() });
     }
 
-    if (!verified) {
-      await this.cleanupFallback(true);
-      return { verified: false, sha256: actualSha256, mode: this.fallbackMode };
+    if (autoDownload) {
+      enqueueBrowserDownload(fileObj, safeName, this.isSafari);
     }
 
-    if (this.fallbackOpfsName) {
-      const name = this.fallbackOpfsName;
-      this.fallbackOpfsName = undefined;
-      await downloadFromOpfsAndScheduleCleanup(name, fileName, mimeType, this.isSafari);
-    } else {
-      const blob = new Blob(this.fallbackChunks, {
-        type: mimeType || "application/octet-stream",
-      });
-      this.fallbackChunks = [];
-      enqueueBrowserDownload(blob, fileName, this.isSafari);
-    }
+    const thumbnailUrl = generateThumbnail
+      ? await generateLightweightThumbnail(fileObj, mediaKind)
+      : undefined;
 
-    return { verified: true, sha256: actualSha256, mode: this.fallbackMode };
+    const record: ReceivedFileRecord = {
+      id: fileId,
+      name: safeName,
+      size: fileObj.size,
+      mimeType: accurateMime,
+      mediaKind,
+      sha256: actualSha256,
+      verified: true,
+      file: fileObj,
+      opfsFileName: scheduleAutoCleanup ? undefined : opfsFileName,
+      thumbnailUrl,
+      autoDownloaded: autoDownload,
+    };
+
+    return { verified: true, sha256: actualSha256, mode, record };
   }
 
   async abort(): Promise<void> {
@@ -522,24 +607,186 @@ export class BatchedFileReceiver {
 }
 
 // ============================================================================
-// 3. SAFARI-SAFE DOWNLOAD QUEUE & OPFS RETRIEVAL
+// 3. LIGHTWEIGHT MEDIA THUMBNAILS, OPFS CLEANUP & SAFARI-SAFE DOWNLOAD QUEUE
 // ============================================================================
 
-async function downloadFromOpfsAndScheduleCleanup(
-  opfsFileName: string,
-  downloadFileName: string,
-  mimeType: string,
-  isSafari: boolean
-): Promise<void> {
-  const root = await navigator.storage.getDirectory();
-  const handle = await root.getFileHandle(opfsFileName);
-  const file = await handle.getFile();
-  const typedBlob =
-    mimeType && file.type !== mimeType ? new Blob([file], { type: mimeType }) : file;
-  enqueueBrowserDownload(typedBlob, downloadFileName, isSafari);
-  setTimeout(() => {
-    root.removeEntry(opfsFileName).catch(() => undefined);
-  }, 120_000);
+async function generateLightweightThumbnail(
+  file: File,
+  mediaKind: ReceivedFileRecord["mediaKind"]
+): Promise<string | undefined> {
+  if (typeof document === "undefined" || typeof URL === "undefined") return undefined;
+
+  if (mediaKind === "image") {
+    // Skip canvas decode on huge RAW/image files (> 35 MB) to preserve mobile RAM
+    if (file.size > 35 * 1024 * 1024) return undefined;
+    const rawUrl = URL.createObjectURL(file);
+    try {
+      const thumb = await downscaleImageToThumbnail(rawUrl, 112);
+      if (thumb) {
+        URL.revokeObjectURL(rawUrl);
+        return thumb;
+      }
+      // For small images (or HEIC natively rendered by Safari <img>), keep direct object URL
+      if (file.size <= 8 * 1024 * 1024) {
+        return rawUrl;
+      }
+      URL.revokeObjectURL(rawUrl);
+      return undefined;
+    } catch {
+      URL.revokeObjectURL(rawUrl);
+      return undefined;
+    }
+  }
+
+  if (mediaKind === "video") {
+    const rawUrl = URL.createObjectURL(file);
+    try {
+      const poster = await captureVideoThumbnail(rawUrl, 112);
+      URL.revokeObjectURL(rawUrl);
+      return poster ?? undefined;
+    } catch {
+      URL.revokeObjectURL(rawUrl);
+      return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+function downscaleImageToThumbnail(srcUrl: string, maxDim: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    const timer = setTimeout(() => resolve(null), 1_500);
+    img.onload = () => {
+      clearTimeout(timer);
+      try {
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const w = Math.max(1, Math.round(img.naturalWidth * scale));
+        const h = Math.max(1, Math.round(img.naturalHeight * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        canvas.toBlob(
+          (blob) => {
+            resolve(blob ? URL.createObjectURL(blob) : null);
+          },
+          "image/jpeg",
+          0.72
+        );
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+    img.src = srcUrl;
+  });
+}
+
+function captureVideoThumbnail(srcUrl: string, maxDim: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    let settled = false;
+    const finish = (url: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.onloadeddata = null;
+      video.onseeked = null;
+      video.onerror = null;
+      video.removeAttribute("src");
+      try {
+        video.load();
+      } catch {
+        // Ignore
+      }
+      resolve(url);
+    };
+
+    const timer = setTimeout(() => finish(null), 1_800);
+
+    const drawFrame = () => {
+      try {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) {
+          finish(null);
+          return;
+        }
+        const scale = Math.min(1, maxDim / Math.max(vw, vh));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(vw * scale));
+        canvas.height = Math.max(1, Math.round(vh * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          finish(null);
+          return;
+        }
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(
+          (blob) => finish(blob ? URL.createObjectURL(blob) : null),
+          "image/jpeg",
+          0.72
+        );
+      } catch {
+        finish(null);
+      }
+    };
+
+    video.onloadeddata = () => {
+      if (video.readyState >= 2) {
+        drawFrame();
+      }
+    };
+    video.onseeked = drawFrame;
+    video.onerror = () => finish(null);
+    video.src = srcUrl;
+  });
+}
+
+/**
+ * Releases temporary OPFS backing files and revokes media thumbnail object URLs
+ * once a completed received batch tray is dismissed or superseded.
+ */
+export function releaseReceivedFiles(records: ReceivedFileRecord[]): void {
+  if (records.length === 0) return;
+  const opfsNames: string[] = [];
+  for (const r of records) {
+    if (r.thumbnailUrl) {
+      try {
+        URL.revokeObjectURL(r.thumbnailUrl);
+      } catch {
+        // Ignore
+      }
+    }
+    if (r.opfsFileName) {
+      opfsNames.push(r.opfsFileName);
+    }
+  }
+  if (
+    opfsNames.length > 0 &&
+    typeof navigator !== "undefined" &&
+    "storage" in navigator &&
+    typeof navigator.storage.getDirectory === "function"
+  ) {
+    void navigator.storage
+      .getDirectory()
+      .then((root) =>
+        Promise.all(opfsNames.map((name) => root.removeEntry(name).catch(() => undefined)))
+      )
+      .catch(() => undefined);
+  }
 }
 
 let downloadChain: Promise<void> = Promise.resolve();

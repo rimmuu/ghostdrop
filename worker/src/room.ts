@@ -270,6 +270,13 @@ export class DiscoveryRoom extends DurableObject {
           const senderVerifiedTarget = attachment.verifiedPeers.includes(targetMeta.peerId);
           const targetVerifiedSender = targetMeta.verifiedPeers.includes(attachment.peerId);
           if (!senderVerifiedTarget || !targetVerifiedSender) {
+            this.safeSend(ws, {
+              type: "error",
+              code: "PEER_NOT_VERIFIED",
+              peerId: targetMeta.peerId,
+              message:
+                "Local verification is still completing on both devices. Re-verifying local link.",
+            });
             return;
           }
         }

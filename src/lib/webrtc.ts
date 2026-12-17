@@ -11,16 +11,18 @@ import {
 } from "./adaptive";
 import { deriveSafetyCode } from "./sha256";
 import { isPrivateOrLocalAddress, parseIceCandidateLine } from "./signaling";
-import { BatchedFileReceiver, SenderHashSession } from "./storage";
+import { BatchedFileReceiver, releaseReceivedFiles, SenderHashSession } from "./storage";
 import type { ClientSignalMessage, WireDeviceMeta } from "./protocol";
 import type {
   ActiveTransfer,
+  ConnectionStrategy,
   FileManifestItem,
   FileProgressEntry,
   IncomingTransferOffer,
   LanTrustStatus,
   PeerDevice,
   ProbeDiagnosis,
+  ReceivedFileRecord,
   TransferDiagnostics,
   TransportProfile,
 } from "./types";
@@ -32,18 +34,41 @@ const DIRECT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun1.l.google.com:19302" },
 ];
 
-// Host-only ICE config used strictly for active same-LAN mDNS verification.
+// Host-only ICE config used strictly for active same-LAN mDNS verification & Tier-2 hotspot transfers.
 const HOST_ONLY_ICE_SERVERS: RTCIceServer[] = [];
 
 const CONTROL_CHANNEL_LABEL = "ghostdrop-control";
 const DATA_CHANNEL_PREFIX = "ghostdrop-data-";
 const ORDERED_DATA_CHANNEL_LABEL = "ghostdrop-data-ord";
+const HOST_TRANSFER_SESSION_PREFIX = "tr-host-";
 
 const LAN_PROBE_TIMEOUT_MS = 7_500;
 const STUN_DIAGNOSTIC_PROBE_TIMEOUT_MS = 6_000;
-const CONNECT_TIMEOUT_MS = 18_000;
+const REUSED_LINK_PING_TIMEOUT_MS = 900;
+const REUSED_TRANSFER_OPEN_TIMEOUT_MS = 4_500;
+const HOST_TRANSFER_CONNECT_TIMEOUT_MS = 7_500;
+const STUN_TRANSFER_CONNECT_TIMEOUT_MS = 12_000;
+const MAX_VERIFIED_LINKS = 6;
 const PROGRESS_EMIT_INTERVAL_MS = 200;
 const DIAGNOSTICS_REFRESH_MS = 1_000;
+
+/**
+ * Pure helper selecting the ordered fallback tiers for an outgoing transfer.
+ * Verified peers always prefer reusing the already-open local WebRTC link, then
+ * a fresh host-only local connection (matching the probe ICE config that succeeded),
+ * and only then STUN-assisted direct ICE.
+ */
+export function chooseConnectionTiers(
+  lanVerified: boolean,
+  hasLiveVerifiedLink: boolean
+): ConnectionStrategy[] {
+  if (lanVerified) {
+    return hasLiveVerifiedLink
+      ? ["reused-local", "fresh-host-only", "fresh-stun-direct"]
+      : ["fresh-host-only", "fresh-stun-direct"];
+  }
+  return ["fresh-stun-direct"];
+}
 
 type SendSignalFn = (msg: ClientSignalMessage) => boolean;
 
@@ -334,6 +359,7 @@ export interface LanProbeResultMeta {
 
 interface LanProbeSession {
   pc: RTCPeerConnection;
+  probeDc: RTCDataChannel | null;
   peerId: string;
   sessionId: string;
   stage: "host-only" | "stun-diagnostic";
@@ -350,6 +376,33 @@ interface LanProbeSession {
   pendingIce: RTCIceCandidateInit[];
   remoteSet: boolean;
   resolved: boolean;
+}
+
+type VerifiedLinkMessage =
+  | { type: "lan-hello"; device: WireDeviceMeta }
+  | { type: "link-ping"; nonce: string }
+  | { type: "link-pong"; nonce: string }
+  | {
+      type: "open-transfer";
+      transferId: string;
+      ctrlId: number;
+      dataIds: number[];
+      ordered: boolean;
+    }
+  | { type: "transfer-ready"; transferId: string }
+  | { type: "transfer-busy"; transferId: string };
+
+interface VerifiedPeerLink {
+  peerId: string;
+  pc: RTCPeerConnection;
+  probeDc: RTCDataChannel;
+  isInitiator: boolean;
+  nextChannelId: number;
+  lastSeenAt: number;
+  verifiedIcePath?: string;
+  verifiedRttMs?: number;
+  pongWaiters: Map<string, () => void>;
+  readyWaiters: Map<string, (status: "ready" | "busy") => void>;
 }
 
 function parseLanHelloDevice(raw: unknown): WireDeviceMeta | null {
@@ -386,9 +439,18 @@ function parseLanHelloDevice(raw: unknown): WireDeviceMeta | null {
 
 interface ActiveTransferSession {
   transferId: string;
+  signalSessionId: string;
   peerId: string;
+  peerName: string;
   direction: "sending" | "receiving";
   pc: RTCPeerConnection;
+  ownsPc: boolean;
+  isHostOnly: boolean;
+  connectionStrategy: ConnectionStrategy;
+  remainingTiers: ConnectionStrategy[];
+  attemptLog: string[];
+  escalating: boolean;
+  reusedPeerReady: boolean;
   controlDc: RTCDataChannel | null;
   dataDcs: RTCDataChannel[];
   offerSent: boolean;
@@ -408,6 +470,8 @@ interface ActiveTransferSession {
   drainWakeup: (() => void) | null;
   yielder: { yieldNow: () => Promise<void>; close: () => void };
   // Sender resources
+  sourcePeer?: PeerDevice;
+  sourceFiles?: File[];
   filesToSend?: Map<string, File>;
   senderHasher?: SenderHashSession;
   connectTimer: ReturnType<typeof setTimeout> | null;
@@ -415,6 +479,7 @@ interface ActiveTransferSession {
   // Receiver resources
   manifest?: FileManifestItem[];
   receiver?: BatchedFileReceiver;
+  receivedFiles: ReceivedFileRecord[];
   fileReady: boolean;
   earlyFrames: Uint8Array[];
   currentFileIndex: number;
@@ -445,6 +510,7 @@ export interface WebRtcManagerCallbacks {
   isStealthPeer: (peerId: string) => boolean;
   isSafari: () => boolean;
   isIOS: () => boolean;
+  isMobile: () => boolean;
   getTransportProfile: () => TransportProfile;
   onLanStatusUpdate: (
     peerId: string,
@@ -458,8 +524,11 @@ export interface WebRtcManagerCallbacks {
 export class GhostDropWebRtcManager {
   private readonly callbacks: WebRtcManagerCallbacks;
   private probes = new Map<string, LanProbeSession>();
+  private verifiedLinks = new Map<string, VerifiedPeerLink>();
   private transfer: ActiveTransferSession | null = null;
   private transferState: ActiveTransfer | null = null;
+  private lastFailedTransfer: { peer: PeerDevice; files: File[] } | null = null;
+  private retainedReceivedFiles: ReceivedFileRecord[] = [];
 
   constructor(callbacks: WebRtcManagerCallbacks) {
     this.callbacks = callbacks;
@@ -470,10 +539,61 @@ export class GhostDropWebRtcManager {
       this.cleanupProbe(probe);
     }
     this.probes.clear();
+    for (const link of this.verifiedLinks.values()) {
+      this.disposeVerifiedLink(link);
+    }
+    this.verifiedLinks.clear();
     if (this.transfer) {
       void this.teardownTransfer(this.transfer, false);
       this.transfer = null;
     }
+    this.releaseRetainedFiles();
+    this.lastFailedTransfer = null;
+  }
+
+  private releaseRetainedFiles(): void {
+    if (this.retainedReceivedFiles.length > 0) {
+      releaseReceivedFiles(this.retainedReceivedFiles);
+      this.retainedReceivedFiles = [];
+    }
+  }
+
+  hasLiveVerifiedLink(peerId: string): boolean {
+    const link = this.verifiedLinks.get(peerId);
+    if (!link) return false;
+    const iceOk =
+      link.pc.iceConnectionState === "connected" ||
+      link.pc.iceConnectionState === "completed";
+    return iceOk && link.probeDc.readyState === "open";
+  }
+
+  handleSignalingError(code: string, peerId?: string): void {
+    if (code !== "PEER_NOT_VERIFIED" || !peerId) return;
+    // Re-assert probe-verified if we hold an active local link to this peer
+    if (this.hasLiveVerifiedLink(peerId)) {
+      this.callbacks.sendSignal({ type: "probe-verified", peerId });
+    }
+    const session = this.transfer;
+    if (
+      session &&
+      session.direction === "sending" &&
+      session.peerId === peerId &&
+      !session.offerSent &&
+      !session.cancelled
+    ) {
+      session.attemptLog.push("Signaling gate: remote peer not yet verified on bridge");
+      this.failTransfer(
+        session,
+        `Local verification on ${session.peerName} expired during signaling. Tap Retry or Re-verify to refresh the local link.`
+      );
+    }
+  }
+
+  async retryLastTransfer(): Promise<void> {
+    if (!this.lastFailedTransfer) return;
+    const { peer, files } = this.lastFailedTransfer;
+    const freshPeer = this.callbacks.getPeer(peer.id) ?? peer;
+    await this.sendFilesToPeer(freshPeer, files);
   }
 
   // =========================================================================
@@ -503,6 +623,7 @@ export class GhostDropWebRtcManager {
 
     const probe: LanProbeSession = {
       pc,
+      probeDc: null,
       peerId,
       sessionId,
       stage: "host-only",
@@ -525,6 +646,7 @@ export class GhostDropWebRtcManager {
     this.probes.set(peerId, probe);
 
     const dc = pc.createDataChannel("ghostdrop-lan-probe", { ordered: true });
+    probe.probeDc = dc;
     this.attachProbeHandlers(probe, dc);
 
     void (async () => {
@@ -568,6 +690,7 @@ export class GhostDropWebRtcManager {
 
     const probe: LanProbeSession = {
       pc,
+      probeDc: null,
       peerId,
       sessionId,
       stage: "stun-diagnostic",
@@ -590,6 +713,7 @@ export class GhostDropWebRtcManager {
     this.probes.set(peerId, probe);
 
     const dc = pc.createDataChannel("ghostdrop-lan-probe", { ordered: true });
+    probe.probeDc = dc;
     this.attachProbeHandlers(probe, dc);
 
     void (async () => {
@@ -616,6 +740,11 @@ export class GhostDropWebRtcManager {
     if (existing) {
       this.cleanupProbe(existing);
       this.probes.delete(peerId);
+    }
+    const link = this.verifiedLinks.get(peerId);
+    if (link) {
+      this.disposeVerifiedLink(link);
+      this.verifiedLinks.delete(peerId);
     }
   }
 
@@ -660,6 +789,7 @@ export class GhostDropWebRtcManager {
       );
       probe = {
         pc,
+        probeDc: null,
         peerId: fromPeerId,
         sessionId,
         stage: isStunStage ? "stun-diagnostic" : "host-only",
@@ -803,8 +933,14 @@ export class GhostDropWebRtcManager {
             revealedDevice: probe.revealedDevice,
           });
 
-          // Give encrypted lan-hello metadata exchange time to finish before closing
-          scheduleCleanClose(probe.revealedDevice ? 250 : 700);
+          // Promote verified host-only local RTCPeerConnection into a reusable peer link
+          // so subsequent hotspot transfers start directly over the proven local SCTP path
+          // without triggering external STUN / cellular double-NAT interference.
+          if (hostOnlyMode && probe.probeDc && probe.probeDc.readyState === "open") {
+            this.promoteProbeToVerifiedLink(probe);
+          } else {
+            scheduleCleanClose(probe.revealedDevice ? 250 : 700);
+          }
           return;
         }
         if (check.hasPair) {
@@ -829,6 +965,7 @@ export class GhostDropWebRtcManager {
     };
 
     const bindChannel = (dc: RTCDataChannel) => {
+      probe.probeDc = dc;
       dc.onopen = () => {
         try {
           // Exchange device metadata directly over the encrypted local WebRTC channel
@@ -855,7 +992,6 @@ export class GhostDropWebRtcManager {
               icePath: probe.verifiedIcePath,
               revealedDevice: revealed,
             });
-            scheduleCleanClose(200);
             return;
           }
         }
@@ -943,7 +1079,214 @@ export class GhostDropWebRtcManager {
   }
 
   // =========================================================================
-  // 2. DUAL-PLANE RELIABLE UNORDERED P2P FILE TRANSFER ENGINE (v1.2)
+  // 1B. PERSISTENT VERIFIED LOCAL WEBRTC LINK POOL (HOTSPOT-RESILIENT REUSE)
+  // =========================================================================
+
+  private promoteProbeToVerifiedLink(probe: LanProbeSession): void {
+    clearTimeout(probe.timer);
+    if (probe.closeTimer) {
+      clearTimeout(probe.closeTimer);
+      probe.closeTimer = null;
+    }
+    if (this.probes.get(probe.peerId) === probe) {
+      this.probes.delete(probe.peerId);
+    }
+
+    const dc = probe.probeDc;
+    if (!dc || dc.readyState !== "open") {
+      this.cleanupProbe(probe);
+      return;
+    }
+
+    // Replace any older verified link for the same peer
+    const prev = this.verifiedLinks.get(probe.peerId);
+    if (prev && prev.pc !== probe.pc) {
+      this.disposeVerifiedLink(prev);
+      this.verifiedLinks.delete(probe.peerId);
+    }
+
+    // Bound memory/sockets on mobile Safari by evicting oldest idle link when > MAX_VERIFIED_LINKS
+    if (this.verifiedLinks.size >= MAX_VERIFIED_LINKS) {
+      let oldest: VerifiedPeerLink | null = null;
+      for (const candidate of this.verifiedLinks.values()) {
+        if (this.transfer && this.transfer.pc === candidate.pc) continue;
+        if (!oldest || candidate.lastSeenAt < oldest.lastSeenAt) {
+          oldest = candidate;
+        }
+      }
+      if (oldest) {
+        this.disposeVerifiedLink(oldest);
+        this.verifiedLinks.delete(oldest.peerId);
+      }
+    }
+
+    const link: VerifiedPeerLink = {
+      peerId: probe.peerId,
+      pc: probe.pc,
+      probeDc: dc,
+      isInitiator: probe.isInitiator,
+      // Even IDs for probe initiator, odd IDs for responder -> zero negotiated-ID collision
+      nextChannelId: probe.isInitiator ? 2 : 3,
+      lastSeenAt: Date.now(),
+      verifiedIcePath: probe.verifiedIcePath,
+      verifiedRttMs: probe.verifiedRttMs,
+      pongWaiters: new Map(),
+      readyWaiters: new Map(),
+    };
+
+    // Stop sending further probe ICE; keep pc + probeDc alive for instant transfer reuse
+    link.pc.onicecandidate = null;
+    link.pc.ondatachannel = null;
+    link.pc.oniceconnectionstatechange = () => {
+      if (link.pc.iceConnectionState === "failed" || link.pc.iceConnectionState === "closed") {
+        if (this.verifiedLinks.get(link.peerId) === link) {
+          this.verifiedLinks.delete(link.peerId);
+          this.disposeVerifiedLink(link);
+        }
+      }
+    };
+
+    dc.onclose = () => {
+      if (this.verifiedLinks.get(link.peerId) === link) {
+        this.verifiedLinks.delete(link.peerId);
+        this.disposeVerifiedLink(link);
+      }
+    };
+
+    dc.onmessage = (event) => {
+      link.lastSeenAt = Date.now();
+      if (typeof event.data !== "string" || !event.data.startsWith("{")) return;
+
+      const revealed = parseLanHelloDevice(event.data);
+      if (revealed) {
+        this.callbacks.onLanStatusUpdate(link.peerId, "verified", {
+          rttMs: link.verifiedRttMs,
+          diagnosis: "verified-local",
+          icePath: link.verifiedIcePath,
+          revealedDevice: revealed,
+        });
+        return;
+      }
+
+      let msg: VerifiedLinkMessage;
+      try {
+        msg = JSON.parse(event.data) as VerifiedLinkMessage;
+      } catch {
+        return;
+      }
+
+      if (msg.type === "link-ping" && typeof msg.nonce === "string") {
+        this.safeSendLinkMsg(link, { type: "link-pong", nonce: msg.nonce });
+        return;
+      }
+
+      if (msg.type === "link-pong" && typeof msg.nonce === "string") {
+        const resolve = link.pongWaiters.get(msg.nonce);
+        if (resolve) {
+          link.pongWaiters.delete(msg.nonce);
+          resolve();
+        }
+        return;
+      }
+
+      if (msg.type === "transfer-ready" && typeof msg.transferId === "string") {
+        const resolve = link.readyWaiters.get(msg.transferId);
+        if (resolve) {
+          link.readyWaiters.delete(msg.transferId);
+          resolve("ready");
+        }
+        return;
+      }
+
+      if (msg.type === "transfer-busy" && typeof msg.transferId === "string") {
+        const resolve = link.readyWaiters.get(msg.transferId);
+        if (resolve) {
+          link.readyWaiters.delete(msg.transferId);
+          resolve("busy");
+        }
+        return;
+      }
+
+      if (
+        msg.type === "open-transfer" &&
+        typeof msg.transferId === "string" &&
+        typeof msg.ctrlId === "number" &&
+        Array.isArray(msg.dataIds)
+      ) {
+        void this.handleIncomingReusedTransfer(link, msg);
+      }
+    };
+
+    this.verifiedLinks.set(link.peerId, link);
+  }
+
+  private safeSendLinkMsg(link: VerifiedPeerLink, payload: VerifiedLinkMessage): boolean {
+    if (link.probeDc.readyState !== "open") return false;
+    try {
+      link.probeDc.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private allocateChannelId(link: VerifiedPeerLink): number {
+    const id = link.nextChannelId;
+    link.nextChannelId += 2;
+    if (link.nextChannelId > 1000) {
+      link.nextChannelId = link.isInitiator ? 2 : 3;
+    }
+    return id;
+  }
+
+  private verifyLinkAlive(link: VerifiedPeerLink): Promise<boolean> {
+    const iceOk =
+      link.pc.iceConnectionState === "connected" ||
+      link.pc.iceConnectionState === "completed";
+    if (!iceOk || link.probeDc.readyState !== "open") {
+      return Promise.resolve(false);
+    }
+
+    const nonce = randomId().slice(0, 12);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        link.pongWaiters.delete(nonce);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), REUSED_LINK_PING_TIMEOUT_MS);
+      link.pongWaiters.set(nonce, () => finish(true));
+      if (!this.safeSendLinkMsg(link, { type: "link-ping", nonce })) {
+        finish(false);
+      }
+    });
+  }
+
+  private disposeVerifiedLink(link: VerifiedPeerLink): void {
+    link.pongWaiters.clear();
+    link.readyWaiters.clear();
+    try {
+      link.probeDc.onmessage = null;
+      link.probeDc.onclose = null;
+      link.probeDc.close();
+    } catch {
+      // Ignore
+    }
+    try {
+      link.pc.onicecandidate = null;
+      link.pc.ondatachannel = null;
+      link.pc.oniceconnectionstatechange = null;
+      link.pc.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  // =========================================================================
+  // 2. 3-TIER HOTSPOT-RESILIENT TRANSFER MANAGER + v1.3 ENGINE
   // =========================================================================
 
   async sendFilesToPeer(peer: PeerDevice, files: File[]): Promise<void> {
@@ -952,6 +1295,9 @@ export class GhostDropWebRtcManager {
     if (this.transfer) {
       await this.cancelActiveTransfer();
     }
+
+    this.releaseRetainedFiles();
+    this.lastFailedTransfer = null;
 
     const transferId = randomId();
     const manifest: FileManifestItem[] = [];
@@ -971,6 +1317,37 @@ export class GhostDropWebRtcManager {
       totalBytes += file.size;
     }
 
+    const tiers = chooseConnectionTiers(
+      peer.lanStatus === "verified",
+      this.hasLiveVerifiedLink(peer.id)
+    );
+
+    await this.startSenderTransferAttempt({
+      transferId,
+      peer,
+      sourceFiles: files,
+      manifest,
+      fileMap,
+      totalBytes,
+      tiers,
+      attemptLog: [],
+    });
+  }
+
+  private async startSenderTransferAttempt(params: {
+    transferId: string;
+    peer: PeerDevice;
+    sourceFiles: File[];
+    manifest: FileManifestItem[];
+    fileMap: Map<string, File>;
+    totalBytes: number;
+    tiers: ConnectionStrategy[];
+    attemptLog: string[];
+  }): Promise<void> {
+    const { transferId, peer, sourceFiles, manifest, fileMap, totalBytes, attemptLog } = params;
+    const [strategy, ...remainingTiers] = params.tiers;
+    if (!strategy) return;
+
     const caps = detectDeviceCapabilities(this.callbacks.isIOS(), this.callbacks.isSafari());
     const profile = this.callbacks.getTransportProfile();
     const pairKind = classifyPeerPair(
@@ -978,46 +1355,121 @@ export class GhostDropWebRtcManager {
       peer
     );
     const adaptive = new AdaptiveTransferController(caps, undefined, profile, pairKind);
-    const senderHasher = new SenderHashSession();
 
-    const pc = new RTCPeerConnection({
-      iceServers: DIRECT_ICE_SERVERS,
-      iceCandidatePoolSize: 2,
-    });
-
-    // Plane 1: Dedicated ordered control channel (never blocked behind file chunks)
-    const controlDc = pc.createDataChannel(CONTROL_CHANNEL_LABEL, { ordered: true });
-
-    // Plane 2: Benchmark-driven single ordered channel (v1.3) OR 2 unordered channels (v1.2 fallback)
+    let pc: RTCPeerConnection;
+    let ownsPc = true;
+    let isHostOnly = strategy !== "fresh-stun-direct";
+    let signalSessionId =
+      strategy === "fresh-host-only"
+        ? `${HOST_TRANSFER_SESSION_PREFIX}${transferId}`
+        : transferId;
+    let controlDc: RTCDataChannel;
     const dataDcs: RTCDataChannel[] = [];
-    const perChannelLow = Math.max(
-      64 * 1024,
-      Math.floor(adaptive.lowThresholdBytes / adaptive.dataChannelCount)
-    );
-    if (adaptive.orderedData) {
-      const ordDc = pc.createDataChannel(ORDERED_DATA_CHANNEL_LABEL, { ordered: true });
-      ordDc.binaryType = "arraybuffer";
-      ordDc.bufferedAmountLowThreshold = perChannelLow;
-      dataDcs.push(ordDc);
-    } else {
-      for (let idx = 0; idx < adaptive.dataChannelCount; idx++) {
-        const dataDc = pc.createDataChannel(`${DATA_CHANNEL_PREFIX}${idx}`, {
-          ordered: false,
-        });
+    let reusedLink: VerifiedPeerLink | null = null;
+    let reusedOpenMsg: Extract<VerifiedLinkMessage, { type: "open-transfer" }> | null = null;
+
+    if (strategy === "reused-local") {
+      const link = this.verifiedLinks.get(peer.id);
+      const alive = link ? await this.verifyLinkAlive(link) : false;
+      if (!link || !alive) {
+        if (link) {
+          this.verifiedLinks.delete(peer.id);
+          this.disposeVerifiedLink(link);
+        }
+        attemptLog.push("Reused local link: unavailable (re-establishing)");
+        if (remainingTiers.length > 0) {
+          await this.startSenderTransferAttempt({
+            ...params,
+            tiers: remainingTiers,
+            attemptLog,
+          });
+        }
+        return;
+      }
+
+      reusedLink = link;
+      pc = link.pc;
+      ownsPc = false;
+      isHostOnly = true;
+      signalSessionId = `reused-${transferId}`;
+
+      const ctrlId = this.allocateChannelId(link);
+      const dataIds = adaptive.orderedData
+        ? [this.allocateChannelId(link)]
+        : Array.from({ length: adaptive.dataChannelCount }, () => this.allocateChannelId(link));
+
+      const perChannelLow = Math.max(
+        64 * 1024,
+        Math.floor(adaptive.lowThresholdBytes / adaptive.dataChannelCount)
+      );
+
+      controlDc = pc.createDataChannel(CONTROL_CHANNEL_LABEL, {
+        negotiated: true,
+        id: ctrlId,
+        ordered: true,
+      });
+
+      for (let idx = 0; idx < dataIds.length; idx++) {
+        const dataDc = pc.createDataChannel(
+          adaptive.orderedData ? ORDERED_DATA_CHANNEL_LABEL : `${DATA_CHANNEL_PREFIX}${idx}`,
+          {
+            negotiated: true,
+            id: dataIds[idx],
+            ordered: adaptive.orderedData,
+          }
+        );
         dataDc.binaryType = "arraybuffer";
         dataDc.bufferedAmountLowThreshold = perChannelLow;
         dataDcs.push(dataDc);
       }
+
+      reusedOpenMsg = {
+        type: "open-transfer",
+        transferId,
+        ctrlId,
+        dataIds,
+        ordered: adaptive.orderedData,
+      };
+    } else {
+      // Tier 2 (fresh host-only: iceServers: []) or Tier 3 (STUN direct without pool bloat)
+      pc = new RTCPeerConnection({
+        iceServers: strategy === "fresh-host-only" ? HOST_ONLY_ICE_SERVERS : DIRECT_ICE_SERVERS,
+      });
+      ownsPc = true;
+
+      controlDc = pc.createDataChannel(CONTROL_CHANNEL_LABEL, { ordered: true });
+      const perChannelLow = Math.max(
+        64 * 1024,
+        Math.floor(adaptive.lowThresholdBytes / adaptive.dataChannelCount)
+      );
+      if (adaptive.orderedData) {
+        const ordDc = pc.createDataChannel(ORDERED_DATA_CHANNEL_LABEL, { ordered: true });
+        ordDc.binaryType = "arraybuffer";
+        ordDc.bufferedAmountLowThreshold = perChannelLow;
+        dataDcs.push(ordDc);
+      } else {
+        for (let idx = 0; idx < adaptive.dataChannelCount; idx++) {
+          const dataDc = pc.createDataChannel(`${DATA_CHANNEL_PREFIX}${idx}`, {
+            ordered: false,
+          });
+          dataDc.binaryType = "arraybuffer";
+          dataDc.bufferedAmountLowThreshold = perChannelLow;
+          dataDcs.push(dataDc);
+        }
+      }
     }
+
+    const senderHasher = new SenderHashSession();
 
     const initialDiagnostics: TransferDiagnostics = {
       transportProfile: profile,
       profileLabel: adaptive.profileLabel,
-      icePath: "Negotiating",
+      connectionStrategy: strategy,
+      icePath: strategy === "reused-local" ? reusedLink?.verifiedIcePath || "Direct LAN (reused)" : "Negotiating",
       localCandidateType: "unknown",
       remoteCandidateType: "unknown",
       protocol: "UDP",
-      rttMs: peer.lanRttMs ?? null,
+      rttMs: peer.lanRttMs ?? reusedLink?.verifiedRttMs ?? null,
       sctpMaxMessageBytes: null,
       dataChannelCount: adaptive.dataChannelCount,
       unorderedData: !adaptive.orderedData,
@@ -1035,9 +1487,18 @@ export class GhostDropWebRtcManager {
 
     const session: ActiveTransferSession = {
       transferId,
+      signalSessionId,
       peerId: peer.id,
+      peerName: peer.name,
       direction: "sending",
       pc,
+      ownsPc,
+      isHostOnly,
+      connectionStrategy: strategy,
+      remainingTiers,
+      attemptLog,
+      escalating: false,
+      reusedPeerReady: strategy !== "reused-local",
       controlDc,
       dataDcs,
       offerSent: false,
@@ -1055,10 +1516,13 @@ export class GhostDropWebRtcManager {
       lastDiagnosticsAt: 0,
       drainWakeup: null,
       yielder: createMacrotaskYielder(),
+      sourcePeer: peer,
+      sourceFiles,
       filesToSend: fileMap,
       senderHasher,
       connectTimer: null,
       wakeLock: null,
+      receivedFiles: [],
       fileReady: false,
       earlyFrames: [],
       currentFileIndex: -1,
@@ -1072,7 +1536,7 @@ export class GhostDropWebRtcManager {
       remoteCandidates: 0,
       bytesTransferred: 0,
       totalBytes,
-      lanVerified: peer.lanStatus === "verified",
+      lanVerified: peer.lanStatus === "verified" || strategy === "reused-local",
       safetyCode: null,
     };
 
@@ -1098,23 +1562,33 @@ export class GhostDropWebRtcManager {
       safetyCode: null,
       lanVerified: session.lanVerified,
       diagnostics: initialDiagnostics,
+      canRetry: false,
       startedAt: Date.now(),
     });
 
     await this.acquireWakeLock(session);
-    this.attachTransferPcHandlers(session, peer.name);
+    if (this.transfer !== session || session.cancelled) return;
+
+    if (ownsPc) {
+      this.attachTransferPcHandlers(session, peer.name);
+    }
+
+    const timeoutMs =
+      strategy === "reused-local"
+        ? REUSED_TRANSFER_OPEN_TIMEOUT_MS
+        : strategy === "fresh-host-only"
+          ? HOST_TRANSFER_CONNECT_TIMEOUT_MS
+          : STUN_TRANSFER_CONNECT_TIMEOUT_MS;
 
     session.connectTimer = setTimeout(() => {
-      if (this.transfer === session && this.transferState?.status === "connecting") {
-        this.failTransfer(
-          session,
-          this.describeDirectFailure(session, peer.name, true)
-        );
+      if (this.transfer === session && !session.offerSent && !session.cancelled) {
+        void this.escalateOrFailTransfer(session, true);
       }
-    }, CONNECT_TIMEOUT_MS);
+    }, timeoutMs);
 
     const maybeSendOffer = () => {
       if (this.transfer !== session || session.cancelled || session.offerSent) return;
+      if (!session.reusedPeerReady) return;
       if (controlDc.readyState !== "open") return;
       const openDataCount = dataDcs.filter((d) => d.readyState === "open").length;
       if (openDataCount === 0) return;
@@ -1160,13 +1634,18 @@ export class GhostDropWebRtcManager {
       if (
         this.transfer === session &&
         !session.cancelled &&
+        !session.escalating &&
         this.transferState &&
         !["completed", "declined", "cancelled", "error"].includes(this.transferState.status)
       ) {
-        this.failTransfer(
-          session,
-          "Connection closed before transfer finished. Keep GhostDrop open on both devices."
-        );
+        if (!session.offerSent) {
+          void this.escalateOrFailTransfer(session, false);
+        } else {
+          this.failTransfer(
+            session,
+            "Connection closed before transfer finished. Keep GhostDrop open on both devices."
+          );
+        }
       }
     };
 
@@ -1189,6 +1668,27 @@ export class GhostDropWebRtcManager {
       };
     }
 
+    if (strategy === "reused-local" && reusedLink && reusedOpenMsg) {
+      reusedLink.readyWaiters.set(transferId, (status) => {
+        if (this.transfer !== session || session.cancelled) return;
+        if (status === "busy") {
+          this.failTransfer(session, `${peer.name} is busy with another transfer.`);
+          return;
+        }
+        session.reusedPeerReady = true;
+        maybeSendOffer();
+      });
+
+      if (!this.safeSendLinkMsg(reusedLink, reusedOpenMsg)) {
+        reusedLink.readyWaiters.delete(transferId);
+        void this.escalateOrFailTransfer(session, false);
+        return;
+      }
+      // In case channels opened synchronously once ready arrives
+      queueMicrotask(maybeSendOffer);
+      return;
+    }
+
     try {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
@@ -1197,19 +1697,259 @@ export class GhostDropWebRtcManager {
           type: "signal",
           to: peer.id,
           channel: "transfer",
-          sessionId: transferId,
+          sessionId: signalSessionId,
           payload: { kind: "sdp", sdpType: "offer", sdp: offer.sdp },
         });
         if (!sent) {
           this.failTransfer(
             session,
-            "Signaling connection is offline. Reconnect to Wi-Fi and try again."
+            "Signaling connection is offline. Reconnect to Wi-Fi or your hotspot and try again."
           );
         }
       }
     } catch {
-      this.failTransfer(session, "Could not start WebRTC connection on this browser.");
+      void this.escalateOrFailTransfer(session, false);
     }
+  }
+
+  private async escalateOrFailTransfer(
+    session: ActiveTransferSession,
+    timedOut: boolean
+  ): Promise<void> {
+    if (this.transfer !== session || session.cancelled || session.escalating) return;
+
+    const label =
+      session.connectionStrategy === "reused-local"
+        ? "Reused local link"
+        : session.connectionStrategy === "fresh-host-only"
+          ? "Host-only LAN ICE"
+          : "STUN direct ICE";
+    const detail =
+      session.connectionStrategy === "reused-local"
+        ? timedOut
+          ? "timed out"
+          : "closed"
+        : `${timedOut ? "timed out" : "failed"} (${session.localHostCandidates} host, ${session.localSrflxCandidates} STUN / ${session.remoteCandidates} remote)`;
+    const nextLog = [...session.attemptLog, `${label}: ${detail}`];
+
+    if (session.connectionStrategy === "reused-local") {
+      const stale = this.verifiedLinks.get(session.peerId);
+      if (stale && stale.pc === session.pc) {
+        this.verifiedLinks.delete(session.peerId);
+        this.disposeVerifiedLink(stale);
+      }
+    }
+
+    if (
+      session.direction === "sending" &&
+      !session.offerSent &&
+      session.remainingTiers.length > 0 &&
+      session.sourcePeer &&
+      session.sourceFiles &&
+      session.filesToSend
+    ) {
+      session.escalating = true;
+      session.cancelled = true;
+      await this.teardownTransfer(session, session.ownsPc);
+      if (this.transfer === session) {
+        this.transfer = null;
+      }
+
+      const manifest: FileManifestItem[] = (this.transferState?.files ?? []).map((f) => ({
+        id: f.id,
+        name: f.name,
+        size: f.size,
+        type: f.type,
+      }));
+      await this.startSenderTransferAttempt({
+        transferId: randomId(),
+        peer: session.sourcePeer,
+        sourceFiles: session.sourceFiles,
+        manifest,
+        fileMap: session.filesToSend,
+        totalBytes: session.totalBytes,
+        tiers: session.remainingTiers,
+        attemptLog: nextLog,
+      });
+      return;
+    }
+
+    session.attemptLog = nextLog;
+    this.failTransfer(
+      session,
+      this.describeDirectFailure(session, session.peerName, timedOut)
+    );
+  }
+
+  private async handleIncomingReusedTransfer(
+    link: VerifiedPeerLink,
+    msg: Extract<VerifiedLinkMessage, { type: "open-transfer" }>
+  ): Promise<void> {
+    const peer = this.callbacks.getPeer(link.peerId);
+    if (!peer) return;
+
+    if (
+      this.transfer &&
+      this.transferState &&
+      ["connecting", "waiting-accept", "transferring", "verifying"].includes(
+        this.transferState.status
+      )
+    ) {
+      this.safeSendLinkMsg(link, { type: "transfer-busy", transferId: msg.transferId });
+      return;
+    }
+
+    if (this.transfer) {
+      await this.teardownTransfer(this.transfer, false);
+      this.transfer = null;
+    }
+
+    const caps = detectDeviceCapabilities(this.callbacks.isIOS(), this.callbacks.isSafari());
+    const profile = this.callbacks.getTransportProfile();
+    const pairKind = classifyPeerPair(
+      this.callbacks.isIOS() || this.callbacks.isSafari(),
+      peer
+    );
+    const adaptive = new AdaptiveTransferController(
+      caps,
+      link.pc.sctp?.maxMessageSize,
+      profile,
+      pairKind
+    );
+    const receiver = new BatchedFileReceiver(
+      adaptive.writeBatchBytes,
+      this.callbacks.isSafari()
+    );
+
+    const initialDiagnostics: TransferDiagnostics = {
+      transportProfile: profile,
+      profileLabel: adaptive.profileLabel,
+      connectionStrategy: "reused-local",
+      icePath: link.verifiedIcePath || "Direct LAN (reused)",
+      localCandidateType: "host",
+      remoteCandidateType: "host",
+      protocol: "UDP",
+      rttMs: peer.lanRttMs ?? link.verifiedRttMs ?? null,
+      sctpMaxMessageBytes:
+        typeof link.pc.sctp?.maxMessageSize === "number" ? link.pc.sctp.maxMessageSize : null,
+      dataChannelCount: msg.dataIds.length,
+      unorderedData: !msg.ordered,
+      activeChunkBytes: adaptive.currentChunkBytes + CHUNK_HEADER_BYTES,
+      highWatermarkBytes: adaptive.highWatermarkBytes,
+      backpressurePauses: 0,
+      avgBackpressureWaitMs: 0,
+      receiverFlushes: 0,
+      receiverQueueDepth: 0,
+      receiverPeakQueueDepth: 0,
+      outOfOrderChunks: 0,
+      hashEngine: receiver.hashEngine,
+      storageEngine: receiver.activeMode,
+    };
+
+    const controlDc = link.pc.createDataChannel(CONTROL_CHANNEL_LABEL, {
+      negotiated: true,
+      id: msg.ctrlId,
+      ordered: true,
+    });
+    const dataDcs: RTCDataChannel[] = msg.dataIds.map((id, idx) => {
+      const dc = link.pc.createDataChannel(
+        msg.ordered ? ORDERED_DATA_CHANNEL_LABEL : `${DATA_CHANNEL_PREFIX}${idx}`,
+        {
+          negotiated: true,
+          id,
+          ordered: msg.ordered,
+        }
+      );
+      dc.binaryType = "arraybuffer";
+      return dc;
+    });
+
+    const session: ActiveTransferSession = {
+      transferId: msg.transferId,
+      signalSessionId: `reused-${msg.transferId}`,
+      peerId: link.peerId,
+      peerName: peer.name,
+      direction: "receiving",
+      pc: link.pc,
+      ownsPc: false,
+      isHostOnly: true,
+      connectionStrategy: "reused-local",
+      remainingTiers: [],
+      attemptLog: [],
+      escalating: false,
+      reusedPeerReady: true,
+      controlDc,
+      dataDcs,
+      offerSent: false,
+      pendingIce: [],
+      remoteSet: true,
+      cancelled: false,
+      caps,
+      profile,
+      pairKind,
+      adaptive,
+      speedTracker: null,
+      lastMeasuredReceiverBps: null,
+      diagnostics: initialDiagnostics,
+      lastEmitAt: 0,
+      lastDiagnosticsAt: 0,
+      drainWakeup: null,
+      yielder: createMacrotaskYielder(),
+      receiver,
+      receivedFiles: [],
+      connectTimer: null,
+      wakeLock: null,
+      fileReady: false,
+      earlyFrames: [],
+      currentFileIndex: -1,
+      currentFileSize: 0,
+      currentFileBytes: 0,
+      fileBytesCompleteResolver: null,
+      controlChain: Promise.resolve(),
+      ackResolvers: new Map(),
+      localHostCandidates: 0,
+      localSrflxCandidates: 0,
+      remoteCandidates: 0,
+      bytesTransferred: 0,
+      totalBytes: 0,
+      lanVerified: true,
+      safetyCode: null,
+    };
+
+    this.transfer = session;
+
+    controlDc.onmessage = (msgEvent) => {
+      if (typeof msgEvent.data === "string") {
+        this.handleReceiverControlMessage(session, peer, msgEvent.data);
+      }
+    };
+    controlDc.onclose = () => {
+      if (
+        this.transfer === session &&
+        !session.cancelled &&
+        this.transferState &&
+        !["completed", "declined", "cancelled", "error"].includes(
+          this.transferState.status
+        )
+      ) {
+        this.failTransfer(session, "Sender disconnected before transfer completed.");
+      }
+    };
+
+    for (const dc of dataDcs) {
+      dc.onmessage = (msgEvent) => {
+        if (msgEvent.data instanceof ArrayBuffer) {
+          this.handleReceiverBinaryFrame(session, new Uint8Array(msgEvent.data));
+        } else if (msgEvent.data instanceof Blob) {
+          void (msgEvent.data as Blob).arrayBuffer().then((buf) => {
+            this.handleReceiverBinaryFrame(session, new Uint8Array(buf));
+          });
+        }
+      };
+    }
+
+    // Acknowledge channel setup so sender transmits the offer over controlDc without race
+    this.safeSendLinkMsg(link, { type: "transfer-ready", transferId: msg.transferId });
   }
 
   async handleTransferSignal(
@@ -1226,7 +1966,10 @@ export class GhostDropWebRtcManager {
       | { kind: "hangup"; reason?: string }
   ): Promise<void> {
     if (payload.kind === "hangup") {
-      if (this.transfer && this.transfer.transferId === sessionId) {
+      if (
+        this.transfer &&
+        (this.transfer.signalSessionId === sessionId || this.transfer.transferId === sessionId)
+      ) {
         this.callbacks.onIncomingOffer(null);
         this.patchTransferState({ status: "cancelled" });
         await this.teardownTransfer(this.transfer, false);
@@ -1261,6 +2004,14 @@ export class GhostDropWebRtcManager {
         this.transfer = null;
       }
 
+      const isHostOnlyOffer = sessionId.startsWith(HOST_TRANSFER_SESSION_PREFIX);
+      const transferId = isHostOnlyOffer
+        ? sessionId.slice(HOST_TRANSFER_SESSION_PREFIX.length)
+        : sessionId;
+      const connectionStrategy: ConnectionStrategy = isHostOnlyOffer
+        ? "fresh-host-only"
+        : "fresh-stun-direct";
+
       const caps = detectDeviceCapabilities(this.callbacks.isIOS(), this.callbacks.isSafari());
       const profile = this.callbacks.getTransportProfile();
       const pairKind = classifyPeerPair(
@@ -1272,14 +2023,15 @@ export class GhostDropWebRtcManager {
         adaptive.writeBatchBytes,
         this.callbacks.isSafari()
       );
+      // Match the sender's ICE strategy: host-only (iceServers: []) on Tier 2 avoids iOS hotspot STUN interference!
       const pc = new RTCPeerConnection({
-      iceServers: DIRECT_ICE_SERVERS,
-      iceCandidatePoolSize: 2,
-    });
+        iceServers: isHostOnlyOffer ? HOST_ONLY_ICE_SERVERS : DIRECT_ICE_SERVERS,
+      });
 
       const initialDiagnostics: TransferDiagnostics = {
         transportProfile: profile,
         profileLabel: adaptive.profileLabel,
+        connectionStrategy,
         icePath: "Negotiating",
         localCandidateType: "unknown",
         remoteCandidateType: "unknown",
@@ -1301,10 +2053,19 @@ export class GhostDropWebRtcManager {
       };
 
       const session: ActiveTransferSession = {
-        transferId: sessionId,
+        transferId,
+        signalSessionId: sessionId,
         peerId: fromPeerId,
+        peerName: peer.name,
         direction: "receiving",
         pc,
+        ownsPc: true,
+        isHostOnly: isHostOnlyOffer,
+        connectionStrategy,
+        remainingTiers: [],
+        attemptLog: [],
+        escalating: false,
+        reusedPeerReady: true,
         controlDc: null,
         dataDcs: [],
         offerSent: false,
@@ -1323,6 +2084,7 @@ export class GhostDropWebRtcManager {
         drainWakeup: null,
         yielder: createMacrotaskYielder(),
         receiver,
+        receivedFiles: [],
         connectTimer: null,
         wakeLock: null,
         fileReady: false,
@@ -1417,7 +2179,12 @@ export class GhostDropWebRtcManager {
     }
 
     const session = this.transfer;
-    if (!session || session.transferId !== sessionId) return;
+    if (
+      !session ||
+      (session.signalSessionId !== sessionId && session.transferId !== sessionId)
+    ) {
+      return;
+    }
 
     if (payload.kind === "sdp" && payload.sdpType === "answer") {
       try {
@@ -1456,6 +2223,7 @@ export class GhostDropWebRtcManager {
     }
     const peer = this.callbacks.getPeer(session.peerId);
     this.callbacks.onIncomingOffer(null);
+    this.releaseRetainedFiles();
     await this.acquireWakeLock(session);
 
     const now = performance.now();
@@ -1527,13 +2295,15 @@ export class GhostDropWebRtcManager {
       this.sendControl(session.controlDc, { type: "cancel", transferId: session.transferId });
     }
     this.patchTransferState({ status: "cancelled" });
-    await this.teardownTransfer(session, true);
+    await this.teardownTransfer(session, session.ownsPc);
     if (this.transfer === session) {
       this.transfer = null;
     }
   }
 
   dismissTransferSummary(): void {
+    this.releaseRetainedFiles();
+    this.lastFailedTransfer = null;
     this.transferState = null;
     this.callbacks.onTransferUpdate(null);
   }
@@ -2011,12 +2781,26 @@ export class GhostDropWebRtcManager {
         const fileSize = session.currentFileSize;
 
         session.fileReady = false;
-        const result = await session.receiver.finalizeAndDownload(
+        const isSingleDesktopFile =
+          !this.callbacks.isIOS() &&
+          !this.callbacks.isMobile() &&
+          (session.manifest?.length ?? 1) === 1;
+
+        const result = await session.receiver.finalizeFile(
+          msg.fileId,
           msg.sha256,
           fileName,
-          mimeType
+          mimeType,
+          {
+            autoDownload: isSingleDesktopFile,
+            generateThumbnail: true,
+            scheduleAutoCleanup: false,
+          }
         );
-        if (session.cancelled) return;
+        if (session.cancelled) {
+          if (result.record) releaseReceivedFiles([result.record]);
+          return;
+        }
 
         if (!result.verified) {
           if (session.controlDc && session.controlDc.readyState === "open") {
@@ -2034,11 +2818,19 @@ export class GhostDropWebRtcManager {
           return;
         }
 
+        if (result.record) {
+          session.receivedFiles.push(result.record);
+          this.retainedReceivedFiles = [...session.receivedFiles];
+        }
+
         this.updateFileEntry(msg.fileId, {
           status: "done",
           transferredBytes: fileSize,
           sha256: result.sha256,
           verified: true,
+        });
+        this.patchTransferState({
+          receivedFiles: [...session.receivedFiles],
         });
 
         if (session.controlDc && session.controlDc.readyState === "open") {
@@ -2064,6 +2856,7 @@ export class GhostDropWebRtcManager {
           : null;
 
         this.syncDiagnosticsSnapshot(session);
+        this.retainedReceivedFiles = [...session.receivedFiles];
         this.patchTransferState({
           status: "completed",
           transferredBytes: session.totalBytes,
@@ -2072,6 +2865,7 @@ export class GhostDropWebRtcManager {
           peakBytesPerSecond: finalSpeed?.peakBps ?? 0,
           elapsedMs: finalSpeed?.elapsedMs ?? 0,
           etaSeconds: 0,
+          receivedFiles: [...session.receivedFiles],
           diagnostics: { ...session.diagnostics },
         });
         await this.teardownTransfer(session, false);
@@ -2135,24 +2929,28 @@ export class GhostDropWebRtcManager {
     peerName: string,
     timedOut: boolean
   ): string {
+    const trace =
+      session.attemptLog.length > 0 ? ` Tried: ${session.attemptLog.join(" · ")}.` : "";
     if (session.localHostCandidates === 0 && session.localSrflxCandidates === 0) {
-      return `No local or STUN network paths were gathered for ${peerName}. Check browser local network permissions or VPN settings.`;
+      return `No local or STUN network paths were gathered for ${peerName}. Check browser Local Network permissions or VPN settings.${trace}`;
     }
     if (session.localSrflxCandidates === 0 && session.remoteCandidates === 0) {
-      return `Could not reach ${peerName}. Confirm both devices are connected to the same hotspot or Wi-Fi network without client isolation.`;
+      return `Could not reach ${peerName}. Confirm GhostDrop is open in the foreground on both devices.${trace}`;
     }
     if (timedOut) {
-      return `Direct connection to ${peerName} timed out. Your hotspot or router may enforce client isolation or symmetric NAT (GhostDrop does not use paid relays).`;
+      return `Direct connection to ${peerName} timed out across all direct paths (no paid relays used).${trace}`;
     }
-    return `Direct P2P connection to ${peerName} was blocked by hotspot client isolation, symmetric NAT, or a firewall. GhostDrop does not use paid relays.`;
+    return `Direct P2P connection to ${peerName} failed across all direct paths (hotspot firewall, client isolation, or symmetric NAT; no paid relays used).${trace}`;
   }
 
   private attachTransferPcHandlers(session: ActiveTransferSession, peerName: string): void {
-    const { pc, peerId, transferId } = session;
+    const { pc, peerId, signalSessionId } = session;
 
     pc.onicecandidate = (event) => {
       if (!event.candidate || !event.candidate.candidate) return;
-      const parsed = parseIceCandidateLine(event.candidate.candidate);
+      const candStr = event.candidate.candidate;
+      const parsed = parseIceCandidateLine(candStr);
+      if (session.isHostOnly && !candStr.includes(" typ host")) return;
       if (parsed?.type === "host") {
         session.localHostCandidates += 1;
       } else if (parsed?.type === "srflx") {
@@ -2162,10 +2960,10 @@ export class GhostDropWebRtcManager {
         type: "signal",
         to: peerId,
         channel: "transfer",
-        sessionId: transferId,
+        sessionId: signalSessionId,
         payload: {
           kind: "ice",
-          candidate: event.candidate.candidate,
+          candidate: candStr,
           sdpMid: event.candidate.sdpMid,
           sdpMLineIndex: event.candidate.sdpMLineIndex,
         },
@@ -2175,7 +2973,11 @@ export class GhostDropWebRtcManager {
     pc.oniceconnectionstatechange = () => {
       if (this.transfer !== session || session.cancelled) return;
       if (pc.iceConnectionState === "failed") {
-        this.failTransfer(session, this.describeDirectFailure(session, peerName, false));
+        if (session.direction === "sending" && !session.offerSent) {
+          void this.escalateOrFailTransfer(session, false);
+        } else {
+          this.failTransfer(session, this.describeDirectFailure(session, peerName, false));
+        }
       }
     };
   }
@@ -2199,7 +3001,7 @@ export class GhostDropWebRtcManager {
       session.safetyCode = deriveSafetyCode(localFp, remoteFp);
     }
 
-    const pair = await inspectCandidatePair(session.pc, false);
+    const pair = await inspectCandidatePair(session.pc, session.isHostOnly);
     if (pair.isHostLan) {
       session.lanVerified = true;
       this.callbacks.onLanStatusUpdate(session.peerId, "verified", {
@@ -2350,13 +3152,23 @@ export class GhostDropWebRtcManager {
   private failTransfer(session: ActiveTransferSession, message: string): void {
     session.cancelled = true;
     this.callbacks.onIncomingOffer(null);
+    const canRetry =
+      session.direction === "sending" &&
+      Boolean(session.sourcePeer && session.sourceFiles && session.sourceFiles.length > 0);
+    if (canRetry && session.sourcePeer && session.sourceFiles) {
+      this.lastFailedTransfer = {
+        peer: session.sourcePeer,
+        files: session.sourceFiles,
+      };
+    }
     if (this.transferState) {
       this.patchTransferState({
         status: "error",
         errorMessage: message,
+        canRetry,
       });
     }
-    void this.teardownTransfer(session, true);
+    void this.teardownTransfer(session, session.ownsPc);
     if (this.transfer === session) {
       this.transfer = null;
     }
@@ -2423,12 +3235,12 @@ export class GhostDropWebRtcManager {
       session.wakeLock = null;
     }
 
-    if (notifyHangup) {
+    if (notifyHangup && session.ownsPc) {
       this.callbacks.sendSignal({
         type: "signal",
         to: session.peerId,
         channel: "transfer",
-        sessionId: session.transferId,
+        sessionId: session.signalSessionId,
         payload: { kind: "hangup" },
       });
     }
@@ -2447,10 +3259,12 @@ export class GhostDropWebRtcManager {
         dc.onclose = null;
         dc.close();
       }
-      session.pc.onicecandidate = null;
-      session.pc.ondatachannel = null;
-      session.pc.oniceconnectionstatechange = null;
-      session.pc.close();
+      if (session.ownsPc) {
+        session.pc.onicecandidate = null;
+        session.pc.ondatachannel = null;
+        session.pc.oniceconnectionstatechange = null;
+        session.pc.close();
+      }
     } catch {
       // Ignore
     }

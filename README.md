@@ -8,7 +8,7 @@ Peer-to-peer encrypted file transfers across devices on your Wi-Fi.
 No accounts, no pairing codes, no cloud uploads.
 
 [![CI](https://github.com/rimmuu/ghostdrop/actions/workflows/ci.yml/badge.svg)](https://github.com/rimmuu/ghostdrop/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.4.0-0066E6?style=flat)](https://github.com/rimmuu/ghostdrop/releases)
+[![Version](https://img.shields.io/badge/version-1.4.1-0066E6?style=flat)](https://github.com/rimmuu/ghostdrop/releases)
 [![License](https://img.shields.io/badge/license-MIT-1F242D?style=flat)](./LICENSE)
 
 **[Open GhostDrop](https://ghostdrop-fawn.vercel.app)** · [Architecture](./docs/architecture.md) · [Self-Hosting](./docs/self-hosting.md) · [Design System](./docs/design.md)
@@ -45,7 +45,7 @@ No accounts, no pairing codes, no cloud uploads.
 - **Automatic Wi-Fi and hotspot discovery** — Devices on the same Wi-Fi router or personal hotspot discover each other automatically using opaque network buckets, ASN-scoped stealth dual-stack (`IPv4 ↔ IPv6`) and IPv6 `/56` bridges, and symmetric direct local WebRTC verification before trusting peers.
 - **Direct encrypted transfers** — Files travel straight between browsers over DTLS-encrypted WebRTC DataChannels with a 4-digit certificate Safety Code. File contents never touch a server.
 - **Explicit receiver consent** — Every incoming transfer prompts for Accept or Decline before any file data is read or sent. Either device can cancel at any time.
-- **Integrity verification and streaming storage** — Every file is checked end-to-end with Web Worker SHA-256 hashing and streamed directly to browser disk storage (OPFS) where supported to keep memory usage low.
+- **Integrity verification, streaming storage, and batch save** — Every file is verified end-to-end with Web Worker SHA-256 hashing and streamed to browser disk storage (OPFS) where supported. Multi-file transfers present thumbnails, batch selection (`Select all` / `Deselect all`), native **Save All to Photos** / **Save All to Files** (via synchronous Web Share API or File System Access where supported), and lossless streaming **Download All as ZIP**.
 - **Adaptive and Compatibility modes** — Uses the v1.3 single ordered DataChannel engine with live receiver-throughput adaptation by default (`Adaptive`), alongside a legacy `Compatibility` fallback and a built-in peer benchmark and hotspot diagnostic suite under **Advanced Diagnostics**.
 - **Installable PWA** — Mobile-first OLED interface with editable device names, multi-file transfers, live speed/ETA tracking, and Screen Wake Lock during transfers.
 
@@ -81,7 +81,7 @@ npm run dev
 
 Open `http://localhost:3000` in two browser tabs to test locally.
 
-For environment variables, Cloudflare Workers Free + Vercel Hobby deployment, and test commands (`20` frontend tests + `10` worker tests), see [docs/self-hosting.md](./docs/self-hosting.md).
+For environment variables, Cloudflare Workers Free + Vercel Hobby deployment, and test commands (`24` frontend tests + `10` worker tests), see [docs/self-hosting.md](./docs/self-hosting.md).
 
 ## Documentation
 

@@ -82,6 +82,7 @@ export type ServerSignalMessage =
       type: "error";
       code: string;
       message: string;
+      peerId?: string;
     };
 
 export const MAX_SIGNAL_BYTES = 32 * 1024;

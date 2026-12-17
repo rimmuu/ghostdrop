@@ -70,7 +70,7 @@ const workerHandler: ExportedHandler<Env> = {
       return Response.json(
         {
           service: "ghostdrop-signaling",
-          version: "1.4.0",
+          version: "1.4.1",
           status: "ok",
           storage: "none",
           relay: "none",

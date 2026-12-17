@@ -74,9 +74,28 @@ export type TransferStatus =
 
 export type StorageEngineMode = "opfs-sync" | "opfs-writable" | "memory";
 
+export type ConnectionStrategy = "reused-local" | "fresh-host-only" | "fresh-stun-direct";
+
+export type MediaKind = "image" | "video" | "audio" | "document" | "archive" | "other";
+
+export interface ReceivedFileRecord {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  mediaKind: MediaKind;
+  sha256: string;
+  verified: boolean;
+  file: File;
+  opfsFileName?: string;
+  thumbnailUrl?: string;
+  autoDownloaded?: boolean;
+}
+
 export interface TransferDiagnostics {
   transportProfile: TransportProfile;
   profileLabel: string;
+  connectionStrategy?: ConnectionStrategy;
   icePath: string;
   localCandidateType: string;
   remoteCandidateType: string;
@@ -133,6 +152,8 @@ export interface ActiveTransfer {
   lanVerified: boolean;
   storageMode?: StorageEngineMode;
   diagnostics?: TransferDiagnostics;
+  receivedFiles?: ReceivedFileRecord[];
+  canRetry?: boolean;
   errorMessage?: string;
   startedAt: number;
 }

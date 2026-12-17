@@ -249,6 +249,10 @@ export function useGhostDrop() {
       isStealthPeer: (peerId) => stealthPeerChannelsRef.current.has(peerId),
       isSafari: () => profileRef.current.isSafari,
       isIOS: () => profileRef.current.isIOS,
+      isMobile: () =>
+        profileRef.current.isIOS ||
+        profileRef.current.formFactor === "phone" ||
+        profileRef.current.formFactor === "tablet",
       getTransportProfile: () => transportProfileRef.current,
       onLanStatusUpdate: handleLanStatusUpdate,
       onIncomingOffer: (offer) => {
@@ -389,6 +393,10 @@ export function useGhostDrop() {
               void rtc.handleTransferSignal(msg.from, msg.sessionId, msg.payload);
             }
           }
+          break;
+        }
+        case "error": {
+          rtc.handleSignalingError(msg.code, msg.peerId);
           break;
         }
         default:
@@ -588,6 +596,10 @@ export function useGhostDrop() {
     rtcRef.current?.dismissTransferSummary();
   }, []);
 
+  const retryTransfer = useCallback(async () => {
+    await rtcRef.current?.retryLastTransfer();
+  }, []);
+
   const runLocalBenchmark = useCallback(async () => {
     await benchRef.current?.runLocalOnly();
   }, []);
@@ -667,6 +679,7 @@ export function useGhostDrop() {
     declineOffer,
     cancelTransfer,
     dismissTransfer,
+    retryTransfer,
     runLocalBenchmark,
     runPeerBenchmark,
     acceptBenchmarkOffer,

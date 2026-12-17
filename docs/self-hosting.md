@@ -79,7 +79,7 @@ npx wrangler deploy
 ## Verification and Tests
 
 ```bash
-# Frontend: typecheck, 20 unit/engine/hotspot tests, and production build
+# Frontend: typecheck, 24 unit/engine/hotspot/zip tests, and production build
 npm run typecheck
 npm test
 npm run build
