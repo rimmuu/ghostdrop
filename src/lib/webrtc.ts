@@ -10,8 +10,9 @@ import {
   type PeerPairKind,
 } from "./adaptive";
 import { deriveSafetyCode } from "./sha256";
+import { isPrivateOrLocalAddress, parseIceCandidateLine } from "./signaling";
 import { BatchedFileReceiver, SenderHashSession } from "./storage";
-import type { ClientSignalMessage } from "./protocol";
+import type { ClientSignalMessage, WireDeviceMeta } from "./protocol";
 import type {
   ActiveTransfer,
   FileManifestItem,
@@ -19,6 +20,7 @@ import type {
   IncomingTransferOffer,
   LanTrustStatus,
   PeerDevice,
+  ProbeDiagnosis,
   TransferDiagnostics,
   TransportProfile,
 } from "./types";
@@ -27,6 +29,7 @@ import type {
 const DIRECT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.cloudflare.com:3478" },
   { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
 ];
 
 // Host-only ICE config used strictly for active same-LAN mDNS verification.
@@ -36,8 +39,9 @@ const CONTROL_CHANNEL_LABEL = "ghostdrop-control";
 const DATA_CHANNEL_PREFIX = "ghostdrop-data-";
 const ORDERED_DATA_CHANNEL_LABEL = "ghostdrop-data-ord";
 
-const LAN_PROBE_TIMEOUT_MS = 5_500;
-const CONNECT_TIMEOUT_MS = 16_000;
+const LAN_PROBE_TIMEOUT_MS = 7_500;
+const STUN_DIAGNOSTIC_PROBE_TIMEOUT_MS = 6_000;
+const CONNECT_TIMEOUT_MS = 18_000;
 const PROGRESS_EMIT_INTERVAL_MS = 200;
 const DIAGNOSTICS_REFRESH_MS = 1_000;
 
@@ -82,12 +86,94 @@ type ControlMessage =
 
 interface CandidatePairDiagnostics {
   isHostLan: boolean;
+  isDirectNat: boolean;
   hasPair: boolean;
   localType: string;
   remoteType: string;
   protocol: string;
   rttMs: number | null;
   icePath: string;
+}
+
+/**
+ * Classifies an active WebRTC candidate pair symmetrically for both hotspot hosts
+ * and connected clients. Never promotes STUN-only public NAT pairs to verified LAN.
+ */
+export function classifyIcePairLocality(params: {
+  localType: string;
+  remoteType: string;
+  localAddress?: string | null;
+  remoteAddress?: string | null;
+  hostOnlyProbe: boolean;
+}): {
+  isHostLan: boolean;
+  isDirectNat: boolean;
+  icePath: string;
+} {
+  const { localType, remoteType, localAddress, remoteAddress, hostOnlyProbe } = params;
+
+  if (localType === "relay" || remoteType === "relay") {
+    return {
+      isHostLan: false,
+      isDirectNat: false,
+      icePath: `Relayed (${localType} ↔ ${remoteType})`,
+    };
+  }
+
+  const localIsPrivate = localAddress ? isPrivateOrLocalAddress(localAddress) : false;
+  const remoteIsPrivate = remoteAddress ? isPrivateOrLocalAddress(remoteAddress) : false;
+
+  // On a host-only probe (iceServers: []), no external STUN/TURN server exists:
+  // any connected host/prflx pair (including asymmetric prflx <-> host on hotspot bridges)
+  // proves direct local reachability without traversing the internet.
+  if (hostOnlyProbe) {
+    const isHostOrPrflx =
+      (localType === "host" || localType === "prflx") &&
+      (remoteType === "host" || remoteType === "prflx");
+    return {
+      isHostLan: isHostOrPrflx,
+      isDirectNat: false,
+      icePath: isHostOrPrflx
+        ? `Direct LAN (${localType} ↔ ${remoteType})`
+        : `${localType} ↔ ${remoteType}`,
+    };
+  }
+
+  // With STUN enabled (transfers or Stage B diagnostic probes):
+  // - host <-> host is direct local LAN.
+  // - host <-> prflx or prflx <-> host is direct local LAN ONLY when the remote address
+  //   is explicitly proven to be a private/local subnet address (prevents CGNAT false positives).
+  // - Both endpoints explicitly private/local is also direct local LAN.
+  const isSymmetricHostPrflx =
+    (localType === "host" && remoteType === "prflx") ||
+    (localType === "prflx" && remoteType === "host");
+
+  const isHostLan =
+    (localType === "host" && remoteType === "host") ||
+    (isSymmetricHostPrflx && remoteIsPrivate) ||
+    (localIsPrivate && remoteIsPrivate);
+
+  if (isHostLan) {
+    return {
+      isHostLan: true,
+      isDirectNat: false,
+      icePath: `Direct LAN (${localType} ↔ ${remoteType})`,
+    };
+  }
+
+  const isDirectNat =
+    localType === "srflx" ||
+    remoteType === "srflx" ||
+    localType === "prflx" ||
+    remoteType === "prflx";
+
+  return {
+    isHostLan: false,
+    isDirectNat,
+    icePath: isDirectNat
+      ? `NAT direct (${localType} ↔ ${remoteType})`
+      : `${localType} ↔ ${remoteType}`,
+  };
 }
 
 function extractSdpFingerprint(sdp?: string): string | null {
@@ -169,6 +255,7 @@ async function inspectCandidatePair(
     if (!selectedPair) {
       return {
         isHostLan: false,
+        isDirectNat: false,
         hasPair: false,
         localType: "unknown",
         remoteType: "unknown",
@@ -187,6 +274,18 @@ async function inspectCandidatePair(
 
     const localType = String(local?.["candidateType"] || "unknown");
     const remoteType = String(remote?.["candidateType"] || "unknown");
+    const localAddress =
+      typeof local?.["address"] === "string"
+        ? local["address"]
+        : typeof local?.["ip"] === "string"
+          ? local["ip"]
+          : null;
+    const remoteAddress =
+      typeof remote?.["address"] === "string"
+        ? remote["address"]
+        : typeof remote?.["ip"] === "string"
+          ? remote["ip"]
+          : null;
     const protocol = String(local?.["protocol"] || remote?.["protocol"] || "udp").toUpperCase();
     const rttSec =
       typeof selectedPair["currentRoundTripTime"] === "number"
@@ -194,29 +293,28 @@ async function inspectCandidatePair(
         : null;
     const rttMs = rttSec !== null ? Math.round(rttSec * 1000) : null;
 
-    const isHostLan =
-      localType === "host" &&
-      (remoteType === "host" || (allowHostPrflx && remoteType === "prflx"));
-
-    const icePath =
-      localType === "host" && (remoteType === "host" || remoteType === "prflx")
-        ? `Direct LAN (${localType} ↔ ${remoteType})`
-        : localType === "srflx" || remoteType === "srflx"
-          ? `NAT direct (${localType} ↔ ${remoteType})`
-          : `${localType} ↔ ${remoteType}`;
+    const classified = classifyIcePairLocality({
+      localType,
+      remoteType,
+      localAddress,
+      remoteAddress,
+      hostOnlyProbe: allowHostPrflx,
+    });
 
     return {
-      isHostLan,
+      isHostLan: classified.isHostLan,
+      isDirectNat: classified.isDirectNat,
       hasPair: true,
       localType,
       remoteType,
       protocol,
       rttMs,
-      icePath,
+      icePath: classified.icePath,
     };
   } catch {
     return {
       isHostLan: false,
+      isDirectNat: false,
       hasPair: false,
       localType: "unknown",
       remoteType: "unknown",
@@ -227,14 +325,63 @@ async function inspectCandidatePair(
   }
 }
 
+export interface LanProbeResultMeta {
+  rttMs?: number;
+  diagnosis?: ProbeDiagnosis;
+  icePath?: string;
+  revealedDevice?: WireDeviceMeta;
+}
+
 interface LanProbeSession {
   pc: RTCPeerConnection;
   peerId: string;
   sessionId: string;
+  stage: "host-only" | "stun-diagnostic";
+  isStealth: boolean;
+  isInitiator: boolean;
+  localHostCount: number;
+  remoteHostCount: number;
+  localVerified: boolean;
+  verifiedRttMs?: number;
+  verifiedIcePath?: string;
+  revealedDevice?: WireDeviceMeta;
   timer: ReturnType<typeof setTimeout>;
+  closeTimer: ReturnType<typeof setTimeout> | null;
   pendingIce: RTCIceCandidateInit[];
   remoteSet: boolean;
   resolved: boolean;
+}
+
+function parseLanHelloDevice(raw: unknown): WireDeviceMeta | null {
+  if (typeof raw !== "string" || raw.length > 2048 || !raw.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(raw) as { type?: unknown; device?: Record<string, unknown> };
+    if (parsed?.type !== "lan-hello" || !parsed.device || typeof parsed.device !== "object") {
+      return null;
+    }
+    const d = parsed.device;
+    const name =
+      typeof d.name === "string"
+        ? d.name.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 36)
+        : "";
+    const os = typeof d.os === "string" ? d.os.trim().slice(0, 24) || "Device" : "Device";
+    const browser =
+      typeof d.browser === "string" ? d.browser.trim().slice(0, 24) || "Browser" : "Browser";
+    const ff = d.formFactor;
+    if (
+      !name ||
+      (ff !== "phone" && ff !== "tablet" && ff !== "laptop" && ff !== "desktop")
+    ) {
+      return null;
+    }
+    const instanceId =
+      typeof d.instanceId === "string" && /^[a-zA-Z0-9_-]{8,48}$/.test(d.instanceId)
+        ? d.instanceId
+        : undefined;
+    return instanceId ? { name, os, browser, formFactor: ff, instanceId } : { name, os, browser, formFactor: ff };
+  } catch {
+    return null;
+  }
 }
 
 interface ActiveTransferSession {
@@ -280,6 +427,10 @@ interface ActiveTransferSession {
   controlChain: Promise<void>;
   // Sender file-ack waiters
   ackResolvers: Map<string, (ack: { verified: boolean; error?: string }) => void>;
+  // Transfer ICE telemetry for clear hotspot failure diagnostics
+  localHostCandidates: number;
+  localSrflxCandidates: number;
+  remoteCandidates: number;
   // Totals
   bytesTransferred: number;
   totalBytes: number;
@@ -290,10 +441,16 @@ interface ActiveTransferSession {
 export interface WebRtcManagerCallbacks {
   sendSignal: SendSignalFn;
   getPeer: (peerId: string) => PeerDevice | undefined;
+  getLocalDeviceMeta: () => WireDeviceMeta;
+  isStealthPeer: (peerId: string) => boolean;
   isSafari: () => boolean;
   isIOS: () => boolean;
   getTransportProfile: () => TransportProfile;
-  onLanStatusUpdate: (peerId: string, status: LanTrustStatus, rttMs?: number) => void;
+  onLanStatusUpdate: (
+    peerId: string,
+    status: LanTrustStatus,
+    meta?: LanProbeResultMeta
+  ) => void;
   onIncomingOffer: (offer: IncomingTransferOffer | null) => void;
   onTransferUpdate: (transfer: ActiveTransfer | null) => void;
 }
@@ -320,15 +477,25 @@ export class GhostDropWebRtcManager {
   }
 
   // =========================================================================
-  // 1. ACTIVE HOST-ONLY mDNS LAN VERIFICATION PROBE
+  // 1. ACTIVE LOCAL LAN / HOTSPOT VERIFICATION PROBE (TWO-STAGE + STEALTH)
   // =========================================================================
 
-  startLanProbe(selfId: string, peerId: string): void {
+  startLanProbe(
+    selfId: string,
+    peerId: string,
+    options?: { isStealth?: boolean; forceInitiate?: boolean }
+  ): void {
+    const isStealth = Boolean(options?.isStealth);
+    const forceInitiate = Boolean(options?.forceInitiate);
     if (typeof RTCPeerConnection === "undefined") {
-      this.callbacks.onLanStatusUpdate(peerId, "unverified");
+      if (!isStealth) {
+        this.callbacks.onLanStatusUpdate(peerId, "unverified", {
+          diagnosis: "no-local-candidates",
+        });
+      }
       return;
     }
-    if (selfId >= peerId) return;
+    if (!forceInitiate && selfId >= peerId) return;
     if (this.probes.has(peerId)) return;
 
     const sessionId = `lan-${randomId()}`;
@@ -338,15 +505,19 @@ export class GhostDropWebRtcManager {
       pc,
       peerId,
       sessionId,
+      stage: "host-only",
+      isStealth,
+      isInitiator: true,
+      localHostCount: 0,
+      remoteHostCount: 0,
+      localVerified: false,
       pendingIce: [],
       remoteSet: false,
       resolved: false,
+      closeTimer: null,
       timer: setTimeout(() => {
         if (!probe.resolved) {
-          probe.resolved = true;
-          this.callbacks.onLanStatusUpdate(peerId, "unverified");
-          this.cleanupProbe(probe);
-          this.probes.delete(peerId);
+          this.handleProbeFailureOrFallback(probe, "timeout");
         }
       }, LAN_PROBE_TIMEOUT_MS),
     };
@@ -370,7 +541,72 @@ export class GhostDropWebRtcManager {
           });
         }
       } catch {
-        this.failProbe(probe);
+        this.handleProbeFailureOrFallback(probe, "isolated");
+      }
+    })();
+  }
+
+  private startStunDiagnosticProbe(
+    peerId: string,
+    priorLocalHostCount: number,
+    priorRemoteHostCount: number
+  ): void {
+    if (typeof RTCPeerConnection === "undefined") return;
+    if (this.callbacks.isStealthPeer(peerId)) return;
+
+    const existing = this.probes.get(peerId);
+    if (existing) {
+      this.cleanupProbe(existing);
+      this.probes.delete(peerId);
+    }
+
+    const sessionId = `lan-stun-${randomId()}`;
+    const pc = new RTCPeerConnection({
+      iceServers: DIRECT_ICE_SERVERS,
+      iceCandidatePoolSize: 2,
+    });
+
+    const probe: LanProbeSession = {
+      pc,
+      peerId,
+      sessionId,
+      stage: "stun-diagnostic",
+      isStealth: false,
+      isInitiator: true,
+      localHostCount: priorLocalHostCount,
+      remoteHostCount: priorRemoteHostCount,
+      localVerified: false,
+      pendingIce: [],
+      remoteSet: false,
+      resolved: false,
+      closeTimer: null,
+      timer: setTimeout(() => {
+        if (!probe.resolved) {
+          this.handleProbeFailureOrFallback(probe, "timeout");
+        }
+      }, STUN_DIAGNOSTIC_PROBE_TIMEOUT_MS),
+    };
+
+    this.probes.set(peerId, probe);
+
+    const dc = pc.createDataChannel("ghostdrop-lan-probe", { ordered: true });
+    this.attachProbeHandlers(probe, dc);
+
+    void (async () => {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (offer.sdp) {
+          this.callbacks.sendSignal({
+            type: "signal",
+            to: peerId,
+            channel: "lan-probe",
+            sessionId,
+            payload: { kind: "sdp", sdpType: "offer", sdp: offer.sdp },
+          });
+        }
+      } catch {
+        this.handleProbeFailureOrFallback(probe, "isolated");
       }
     })();
   }
@@ -406,26 +642,41 @@ export class GhostDropWebRtcManager {
     let probe = this.probes.get(fromPeerId);
 
     if (payload.kind === "sdp" && payload.sdpType === "offer") {
+      const isStealth = this.callbacks.isStealthPeer(fromPeerId);
+      const isStunStage = sessionId.startsWith("lan-stun-");
+      // Security: never run STUN diagnostic probes against unverified stealth bridge peers
+      if (isStealth && isStunStage) {
+        return;
+      }
+
       if (probe) {
         this.cleanupProbe(probe);
         this.probes.delete(fromPeerId);
       }
-      const pc = new RTCPeerConnection({ iceServers: HOST_ONLY_ICE_SERVERS });
+      const pc = new RTCPeerConnection(
+        isStunStage
+          ? { iceServers: DIRECT_ICE_SERVERS, iceCandidatePoolSize: 2 }
+          : { iceServers: HOST_ONLY_ICE_SERVERS }
+      );
       probe = {
         pc,
         peerId: fromPeerId,
         sessionId,
+        stage: isStunStage ? "stun-diagnostic" : "host-only",
+        isStealth,
+        isInitiator: false,
+        localHostCount: 0,
+        remoteHostCount: 0,
+        localVerified: false,
         pendingIce: [],
         remoteSet: false,
         resolved: false,
+        closeTimer: null,
         timer: setTimeout(() => {
           if (probe && !probe.resolved) {
-            probe.resolved = true;
-            this.callbacks.onLanStatusUpdate(fromPeerId, "unverified");
-            this.cleanupProbe(probe);
-            this.probes.delete(fromPeerId);
+            this.handleProbeFailureOrFallback(probe, "timeout");
           }
-        }, LAN_PROBE_TIMEOUT_MS),
+        }, isStunStage ? STUN_DIAGNOSTIC_PROBE_TIMEOUT_MS : LAN_PROBE_TIMEOUT_MS),
       };
       this.probes.set(fromPeerId, probe);
       this.attachProbeHandlers(probe, null);
@@ -446,7 +697,7 @@ export class GhostDropWebRtcManager {
           });
         }
       } catch {
-        this.failProbe(probe);
+        this.handleProbeFailureOrFallback(probe, "isolated");
       }
       return;
     }
@@ -459,13 +710,19 @@ export class GhostDropWebRtcManager {
         probe.remoteSet = true;
         await this.flushProbeIce(probe);
       } catch {
-        this.failProbe(probe);
+        this.handleProbeFailureOrFallback(probe, "isolated");
       }
       return;
     }
 
     if (payload.kind === "ice") {
-      if (!payload.candidate.includes(" typ host")) return;
+      const parsed = parseIceCandidateLine(payload.candidate);
+      if (probe.stage === "host-only") {
+        if (!payload.candidate.includes(" typ host")) return;
+        probe.remoteHostCount += 1;
+      } else if (parsed?.type === "host") {
+        probe.remoteHostCount += 1;
+      }
       const candidateInit: RTCIceCandidateInit = {
         candidate: payload.candidate,
         sdpMid: payload.sdpMid,
@@ -475,7 +732,7 @@ export class GhostDropWebRtcManager {
         try {
           await probe.pc.addIceCandidate(candidateInit);
         } catch {
-          // Ignore stale/invalid host candidates
+          // Ignore stale/invalid candidates
         }
       } else {
         probe.pendingIce.push(candidateInit);
@@ -488,7 +745,13 @@ export class GhostDropWebRtcManager {
 
     pc.onicecandidate = (event) => {
       if (!event.candidate || !event.candidate.candidate) return;
-      if (!event.candidate.candidate.includes(" typ host")) return;
+      const candStr = event.candidate.candidate;
+      if (probe.stage === "host-only") {
+        if (!candStr.includes(" typ host")) return;
+        probe.localHostCount += 1;
+      } else if (candStr.includes(" typ host")) {
+        probe.localHostCount += 1;
+      }
       this.callbacks.sendSignal({
         type: "signal",
         to: peerId,
@@ -496,7 +759,7 @@ export class GhostDropWebRtcManager {
         sessionId,
         payload: {
           kind: "ice",
-          candidate: event.candidate.candidate,
+          candidate: candStr,
           sdpMid: event.candidate.sdpMid,
           sdpMLineIndex: event.candidate.sdpMLineIndex,
         },
@@ -504,50 +767,98 @@ export class GhostDropWebRtcManager {
     };
 
     let verifying = false;
+    const scheduleCleanClose = (delayMs: number) => {
+      if (probe.closeTimer) clearTimeout(probe.closeTimer);
+      probe.closeTimer = setTimeout(() => {
+        this.cleanupProbe(probe);
+        if (this.probes.get(peerId) === probe) {
+          this.probes.delete(peerId);
+        }
+      }, delayMs);
+    };
+
     const verifyAndFinish = async () => {
       if (probe.resolved || verifying) return;
       verifying = true;
 
-      for (let attempt = 0; attempt < 8; attempt++) {
+      const hostOnlyMode = probe.stage === "host-only";
+
+      for (let attempt = 0; attempt < 10; attempt++) {
         if (probe.resolved) return;
-        const check = await inspectCandidatePair(pc, true);
+        const check = await inspectCandidatePair(pc, hostOnlyMode);
         if (check.isHostLan) {
           probe.resolved = true;
-          this.callbacks.onLanStatusUpdate(peerId, "verified", check.rttMs ?? undefined);
-          setTimeout(() => {
-            this.cleanupProbe(probe);
-            if (this.probes.get(peerId) === probe) {
-              this.probes.delete(peerId);
-            }
-          }, 250);
+          probe.localVerified = true;
+          probe.verifiedRttMs = check.rttMs ?? undefined;
+          probe.verifiedIcePath = check.icePath;
+
+          this.callbacks.sendSignal({
+            type: "probe-verified",
+            peerId,
+          });
+          this.callbacks.onLanStatusUpdate(peerId, "verified", {
+            rttMs: probe.verifiedRttMs,
+            diagnosis: "verified-local",
+            icePath: check.icePath,
+            revealedDevice: probe.revealedDevice,
+          });
+
+          // Give encrypted lan-hello metadata exchange time to finish before closing
+          scheduleCleanClose(probe.revealedDevice ? 250 : 700);
           return;
         }
         if (check.hasPair) {
+          if (!hostOnlyMode && check.isDirectNat && !probe.isStealth) {
+            probe.resolved = true;
+            this.callbacks.onLanStatusUpdate(peerId, "unverified", {
+              rttMs: check.rttMs ?? undefined,
+              diagnosis: "nat-direct",
+              icePath: check.icePath,
+            });
+            scheduleCleanClose(250);
+            return;
+          }
           break;
         }
         await new Promise((r) => setTimeout(r, 100));
       }
 
       if (!probe.resolved) {
-        probe.resolved = true;
-        this.callbacks.onLanStatusUpdate(peerId, "unverified");
-        this.cleanupProbe(probe);
-        if (this.probes.get(peerId) === probe) {
-          this.probes.delete(peerId);
-        }
+        this.handleProbeFailureOrFallback(probe, "isolated");
       }
     };
 
     const bindChannel = (dc: RTCDataChannel) => {
       dc.onopen = () => {
         try {
-          dc.send("lan-ok");
+          // Exchange device metadata directly over the encrypted local WebRTC channel
+          // (never exposed via signaling for stealth dual-stack / IPv6 /56 bridge peers)
+          dc.send(
+            JSON.stringify({
+              type: "lan-hello",
+              device: this.callbacks.getLocalDeviceMeta(),
+            })
+          );
         } catch {
           // Ignore send errors on closing channel
         }
         void verifyAndFinish();
       };
-      dc.onmessage = () => {
+      dc.onmessage = (event) => {
+        const revealed = parseLanHelloDevice(event.data);
+        if (revealed) {
+          probe.revealedDevice = revealed;
+          if (probe.localVerified) {
+            this.callbacks.onLanStatusUpdate(peerId, "verified", {
+              rttMs: probe.verifiedRttMs,
+              diagnosis: "verified-local",
+              icePath: probe.verifiedIcePath,
+              revealedDevice: revealed,
+            });
+            scheduleCleanClose(200);
+            return;
+          }
+        }
         void verifyAndFinish();
       };
     };
@@ -562,7 +873,7 @@ export class GhostDropWebRtcManager {
 
     pc.oniceconnectionstatechange = () => {
       if (pc.iceConnectionState === "failed") {
-        this.failProbe(probe);
+        this.handleProbeFailureOrFallback(probe, "isolated");
       }
     };
   }
@@ -579,18 +890,48 @@ export class GhostDropWebRtcManager {
     }
   }
 
-  private failProbe(probe: LanProbeSession): void {
+  private handleProbeFailureOrFallback(
+    probe: LanProbeSession,
+    reason: "timeout" | "isolated"
+  ): void {
     if (probe.resolved) return;
     probe.resolved = true;
-    this.callbacks.onLanStatusUpdate(probe.peerId, "unverified");
+
+    const { peerId, stage, isStealth, isInitiator, localHostCount, remoteHostCount } = probe;
     this.cleanupProbe(probe);
-    if (this.probes.get(probe.peerId) === probe) {
-      this.probes.delete(probe.peerId);
+    if (this.probes.get(peerId) === probe) {
+      this.probes.delete(peerId);
     }
+
+    // Stealth bridge peers stay strictly silent and invisible on host-only failure
+    if (isStealth) {
+      return;
+    }
+
+    // For primary-room peers whose host-only mDNS probe failed (common on hotspots
+    // blocking UDP 5353 multicast), run Stage B STUN-assisted diagnostic probe to
+    // determine whether a direct private-subnet or NAT-hairpin P2P path exists.
+    if (stage === "host-only" && isInitiator) {
+      this.startStunDiagnosticProbe(peerId, localHostCount, remoteHostCount);
+      return;
+    }
+
+    const diagnosis: ProbeDiagnosis =
+      localHostCount === 0
+        ? "no-local-candidates"
+        : reason === "timeout" && stage === "host-only"
+          ? "timeout"
+          : "isolated";
+
+    this.callbacks.onLanStatusUpdate(peerId, "unverified", { diagnosis });
   }
 
   private cleanupProbe(probe: LanProbeSession): void {
     clearTimeout(probe.timer);
+    if (probe.closeTimer) {
+      clearTimeout(probe.closeTimer);
+      probe.closeTimer = null;
+    }
     try {
       probe.pc.onicecandidate = null;
       probe.pc.ondatachannel = null;
@@ -639,7 +980,10 @@ export class GhostDropWebRtcManager {
     const adaptive = new AdaptiveTransferController(caps, undefined, profile, pairKind);
     const senderHasher = new SenderHashSession();
 
-    const pc = new RTCPeerConnection({ iceServers: DIRECT_ICE_SERVERS });
+    const pc = new RTCPeerConnection({
+      iceServers: DIRECT_ICE_SERVERS,
+      iceCandidatePoolSize: 2,
+    });
 
     // Plane 1: Dedicated ordered control channel (never blocked behind file chunks)
     const controlDc = pc.createDataChannel(CONTROL_CHANNEL_LABEL, { ordered: true });
@@ -723,6 +1067,9 @@ export class GhostDropWebRtcManager {
       fileBytesCompleteResolver: null,
       controlChain: Promise.resolve(),
       ackResolvers: new Map(),
+      localHostCandidates: 0,
+      localSrflxCandidates: 0,
+      remoteCandidates: 0,
       bytesTransferred: 0,
       totalBytes,
       lanVerified: peer.lanStatus === "verified",
@@ -761,7 +1108,7 @@ export class GhostDropWebRtcManager {
       if (this.transfer === session && this.transferState?.status === "connecting") {
         this.failTransfer(
           session,
-          "Direct peer-to-peer connection timed out. Make sure both devices are on the same Wi-Fi without VPN or router client isolation."
+          this.describeDirectFailure(session, peer.name, true)
         );
       }
     }, CONNECT_TIMEOUT_MS);
@@ -925,7 +1272,10 @@ export class GhostDropWebRtcManager {
         adaptive.writeBatchBytes,
         this.callbacks.isSafari()
       );
-      const pc = new RTCPeerConnection({ iceServers: DIRECT_ICE_SERVERS });
+      const pc = new RTCPeerConnection({
+      iceServers: DIRECT_ICE_SERVERS,
+      iceCandidatePoolSize: 2,
+    });
 
       const initialDiagnostics: TransferDiagnostics = {
         transportProfile: profile,
@@ -983,6 +1333,9 @@ export class GhostDropWebRtcManager {
         fileBytesCompleteResolver: null,
         controlChain: Promise.resolve(),
         ackResolvers: new Map(),
+        localHostCandidates: 0,
+        localSrflxCandidates: 0,
+        remoteCandidates: 0,
         bytesTransferred: 0,
         totalBytes: 0,
         lanVerified: peer.lanStatus === "verified",
@@ -1078,6 +1431,7 @@ export class GhostDropWebRtcManager {
     }
 
     if (payload.kind === "ice") {
+      session.remoteCandidates += 1;
       const init: RTCIceCandidateInit = {
         candidate: payload.candidate,
         sdpMid: payload.sdpMid,
@@ -1776,11 +2130,34 @@ export class GhostDropWebRtcManager {
   // SHARED DIAGNOSTICS, TELEMETRY & CLEANUP
   // =========================================================================
 
+  private describeDirectFailure(
+    session: ActiveTransferSession,
+    peerName: string,
+    timedOut: boolean
+  ): string {
+    if (session.localHostCandidates === 0 && session.localSrflxCandidates === 0) {
+      return `No local or STUN network paths were gathered for ${peerName}. Check browser local network permissions or VPN settings.`;
+    }
+    if (session.localSrflxCandidates === 0 && session.remoteCandidates === 0) {
+      return `Could not reach ${peerName}. Confirm both devices are connected to the same hotspot or Wi-Fi network without client isolation.`;
+    }
+    if (timedOut) {
+      return `Direct connection to ${peerName} timed out. Your hotspot or router may enforce client isolation or symmetric NAT (GhostDrop does not use paid relays).`;
+    }
+    return `Direct P2P connection to ${peerName} was blocked by hotspot client isolation, symmetric NAT, or a firewall. GhostDrop does not use paid relays.`;
+  }
+
   private attachTransferPcHandlers(session: ActiveTransferSession, peerName: string): void {
     const { pc, peerId, transferId } = session;
 
     pc.onicecandidate = (event) => {
       if (!event.candidate || !event.candidate.candidate) return;
+      const parsed = parseIceCandidateLine(event.candidate.candidate);
+      if (parsed?.type === "host") {
+        session.localHostCandidates += 1;
+      } else if (parsed?.type === "srflx") {
+        session.localSrflxCandidates += 1;
+      }
       this.callbacks.sendSignal({
         type: "signal",
         to: peerId,
@@ -1798,10 +2175,7 @@ export class GhostDropWebRtcManager {
     pc.oniceconnectionstatechange = () => {
       if (this.transfer !== session || session.cancelled) return;
       if (pc.iceConnectionState === "failed") {
-        this.failTransfer(
-          session,
-          `Could not connect directly to ${peerName}. GhostDrop never uses paid relays — verify both devices are on the same Wi-Fi without VPN or AP isolation.`
-        );
+        this.failTransfer(session, this.describeDirectFailure(session, peerName, false));
       }
     };
   }
@@ -1828,7 +2202,11 @@ export class GhostDropWebRtcManager {
     const pair = await inspectCandidatePair(session.pc, false);
     if (pair.isHostLan) {
       session.lanVerified = true;
-      this.callbacks.onLanStatusUpdate(session.peerId, "verified", pair.rttMs ?? undefined);
+      this.callbacks.onLanStatusUpdate(session.peerId, "verified", {
+        rttMs: pair.rttMs ?? undefined,
+        diagnosis: "verified-local",
+        icePath: pair.icePath,
+      });
     }
 
     if (pair.hasPair) {

@@ -4,14 +4,41 @@ export type LanTrustStatus = "verifying" | "verified" | "unverified";
 
 export type TransportProfile = "v1.3-adaptive" | "v1.2-fallback";
 
+export type BridgeKind = "primary" | "v6-56" | "v4-dualstack" | "v6-dualstack";
+export type ClientIpFamily = "v4" | "v6" | "local";
+
+export type ProbeDiagnosis =
+  | "verifying"
+  | "verified-local"
+  | "nat-direct"
+  | "no-local-candidates"
+  | "isolated"
+  | "timeout";
+
+export interface NetworkDiscoveryDiagnostics {
+  clientIpFamily: ClientIpFamily;
+  roomScope: "local-dev" | "network-bucket";
+  activeBridges: BridgeKind[];
+  stunProbeComplete: boolean;
+  localHostCount: number;
+  localMdnsCount: number;
+  localPrivateIpCount: number;
+  hasStunIpv4: boolean;
+  hasGlobalIpv6: boolean;
+}
+
 export interface PeerDevice {
   id: string;
+  instanceId?: string;
   name: string;
   os: string;
   browser: string;
   formFactor: DeviceFormFactor;
   lanStatus: LanTrustStatus;
   lanRttMs?: number;
+  probeDiagnosis?: ProbeDiagnosis;
+  probePath?: string;
+  discoveredVia?: BridgeKind;
   safetyCode?: string;
 }
 

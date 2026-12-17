@@ -8,7 +8,7 @@ Peer-to-peer encrypted file transfers across devices on your Wi-Fi.
 No accounts, no pairing codes, no cloud uploads.
 
 [![CI](https://github.com/rimmuu/ghostdrop/actions/workflows/ci.yml/badge.svg)](https://github.com/rimmuu/ghostdrop/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.3.0-0066E6?style=flat)](https://github.com/rimmuu/ghostdrop/releases)
+[![Version](https://img.shields.io/badge/version-1.4.0-0066E6?style=flat)](https://github.com/rimmuu/ghostdrop/releases)
 [![License](https://img.shields.io/badge/license-MIT-1F242D?style=flat)](./LICENSE)
 
 **[Open GhostDrop](https://ghostdrop-fawn.vercel.app)** · [Architecture](./docs/architecture.md) · [Self-Hosting](./docs/self-hosting.md) · [Design System](./docs/design.md)
@@ -42,16 +42,16 @@ No accounts, no pairing codes, no cloud uploads.
 
 ## Features
 
-- **Automatic local Wi-Fi discovery** — Devices on the same network find each other automatically and verify direct local reachability before trusting peers.
+- **Automatic Wi-Fi and hotspot discovery** — Devices on the same Wi-Fi router or personal hotspot discover each other automatically using opaque network buckets, ASN-scoped stealth dual-stack (`IPv4 ↔ IPv6`) and IPv6 `/56` bridges, and symmetric direct local WebRTC verification before trusting peers.
 - **Direct encrypted transfers** — Files travel straight between browsers over DTLS-encrypted WebRTC DataChannels with a 4-digit certificate Safety Code. File contents never touch a server.
 - **Explicit receiver consent** — Every incoming transfer prompts for Accept or Decline before any file data is read or sent. Either device can cancel at any time.
 - **Integrity verification and streaming storage** — Every file is checked end-to-end with Web Worker SHA-256 hashing and streamed directly to browser disk storage (OPFS) where supported to keep memory usage low.
-- **Adaptive and Compatibility modes** — Uses a single ordered DataChannel with live receiver-throughput adaptation by default (`Adaptive`), alongside a legacy `Compatibility` fallback and a built-in peer benchmark suite under **Advanced Diagnostics**.
+- **Adaptive and Compatibility modes** — Uses the v1.3 single ordered DataChannel engine with live receiver-throughput adaptation by default (`Adaptive`), alongside a legacy `Compatibility` fallback and a built-in peer benchmark and hotspot diagnostic suite under **Advanced Diagnostics**.
 - **Installable PWA** — Mobile-first OLED interface with editable device names, multi-file transfers, live speed/ETA tracking, and Screen Wake Lock during transfers.
 
 ## How to Use
 
-1. Open [ghostdrop-fawn.vercel.app](https://ghostdrop-fawn.vercel.app) on two or more devices connected to the same Wi-Fi network.
+1. Open [ghostdrop-fawn.vercel.app](https://ghostdrop-fawn.vercel.app) on two or more devices connected to the same Wi-Fi router or personal hotspot (internet access is needed briefly for initial discovery).
 2. Tap a nearby device (or drag and drop files onto it) and select one or more files.
 3. Confirm **Accept** on the receiving device. Files download automatically once integrity verification passes.
 
@@ -81,18 +81,19 @@ npm run dev
 
 Open `http://localhost:3000` in two browser tabs to test locally.
 
-For environment variables, Cloudflare Workers Free + Vercel Hobby deployment, and test commands (`16` frontend tests + `7` worker tests), see [docs/self-hosting.md](./docs/self-hosting.md).
+For environment variables, Cloudflare Workers Free + Vercel Hobby deployment, and test commands (`20` frontend tests + `10` worker tests), see [docs/self-hosting.md](./docs/self-hosting.md).
 
 ## Documentation
 
-- [Architecture & Security Model](./docs/architecture.md) — Signaling design, host-only mDNS LAN verification, v1.3 Adaptive transport engine, benchmark suite, and known browser limitations.
+- [Architecture & Security Model](./docs/architecture.md) — Signaling design, stealth dual-stack and IPv6 `/56` hotspot bridges, host-only local verification, v1.3 Adaptive transport engine, benchmark suite, and platform hotspot limitations.
 - [Self-Hosting & Local Development](./docs/self-hosting.md) — Environment variables, zero-cost deployment steps, and verification commands.
 - [Design System](./docs/design.md) — OLED color tokens, typography, motion rules, and mobile accessibility guidelines.
 
 ## Known Limitations
 
-- **Local Network Privacy (iOS / macOS):** Denying Apple's local network permission prompt prevents direct local Wi-Fi verification.
-- **AP Isolation and VPNs:** Public Wi-Fi networks with client isolation or active VPN tunnels block direct peer-to-peer WebRTC connections. GhostDrop intentionally does not relay files through paid TURN servers and displays a connection error instead.
+- **Local Network Privacy (iOS / macOS):** Denying Apple's local network permission prompt prevents direct local verification. If you allow it after opening GhostDrop, tap **Retry local verification** or return to the tab to re-probe.
+- **Hotspot Restrictions and Carrier APNs:** Some mobile carriers assign hotspot hosts and tethered clients completely separate public IPv4 addresses (separate `dun` tethering APN) without a shared IPv6 `/56` prefix, preventing server-side automatic grouping. Hotspots that block mDNS multicast (`224.0.0.251`) or enforce AP client isolation also restrict automatic verification; **Advanced Diagnostics** surfaces the exact failure cause rather than silently weakening security or using paid TURN relays.
+- **Internet Required for Signaling:** Completely offline hotspots with no cellular or upstream connectivity cannot reach the cloud signaling endpoint.
 - **Background Tabs:** Mobile browsers pause backgrounded tabs; keep GhostDrop visible until a transfer completes.
 
 ## License

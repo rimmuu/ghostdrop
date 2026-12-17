@@ -8,6 +8,7 @@ interface RadarStageProps {
   signalingState: SignalingState;
   activeTransfer: ActiveTransfer | null;
   hiddenUnverifiedCount: number;
+  hiddenNatReachableCount: number;
   onSelectPeer: (peer: PeerDevice) => void;
   onDropFilesOnPeer: (peer: PeerDevice, files: File[]) => void;
   onOpenSecurity: () => void;
@@ -53,6 +54,7 @@ export function RadarStage({
   signalingState,
   activeTransfer,
   hiddenUnverifiedCount,
+  hiddenNatReachableCount,
   onSelectPeer,
   onDropFilesOnPeer,
   onOpenSecurity,
@@ -109,10 +111,10 @@ export function RadarStage({
             </h1>
             <p className="mt-2 text-[14px] leading-relaxed text-[#8E97A4]">
               {signalingState === "offline"
-                ? "Connect to Wi-Fi to discover nearby devices."
+                ? "Connect to Wi-Fi or a hotspot with internet access to discover nearby devices."
                 : signalingState === "error"
                   ? "Unable to reach discovery service. Retrying automatically."
-                  : "Open GhostDrop on another phone or computer on this Wi-Fi to send files directly."}
+                  : "Open GhostDrop on another phone or computer on this Wi-Fi or hotspot to send files directly."}
             </p>
             {hiddenUnverifiedCount > 0 && (
               <button
@@ -120,8 +122,9 @@ export function RadarStage({
                 onClick={onOpenSecurity}
                 className="mt-4 inline-flex min-h-[44px] cursor-pointer items-center rounded-full border border-[#2C3442] bg-[#0E1117] px-4 text-[13px] font-medium text-[#FF9F0A] transition-colors duration-150 hover:bg-[#161B24]"
               >
-                {hiddenUnverifiedCount} unverified network{" "}
-                {hiddenUnverifiedCount === 1 ? "device" : "devices"} filtered
+                {hiddenNatReachableCount > 0
+                  ? `${hiddenUnverifiedCount} nearby ${hiddenUnverifiedCount === 1 ? "device" : "devices"} filtered (mDNS blocked)`
+                  : `${hiddenUnverifiedCount} unverified network ${hiddenUnverifiedCount === 1 ? "device" : "devices"} filtered`}
               </button>
             )}
           </div>

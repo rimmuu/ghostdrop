@@ -1,10 +1,11 @@
-import type { DeviceFormFactor } from "./types";
+import type { BridgeKind, ClientIpFamily, DeviceFormFactor } from "./types";
 
 export interface WireDeviceMeta {
   name: string;
   os: string;
   browser: string;
   formFactor: DeviceFormFactor;
+  instanceId?: string;
 }
 
 export interface WirePeer extends WireDeviceMeta {
@@ -15,6 +16,10 @@ export type ClientSignalMessage =
   | {
       type: "announce";
       device: WireDeviceMeta;
+    }
+  | {
+      type: "probe-verified";
+      peerId: string;
     }
   | {
       type: "signal";
@@ -37,7 +42,10 @@ export type ServerSignalMessage =
       type: "welcome";
       selfId: string;
       peers: WirePeer[];
+      stealthPeerIds?: string[];
       roomScope: "local-dev" | "network-bucket";
+      clientIpFamily?: ClientIpFamily;
+      bridgeKind?: BridgeKind;
     }
   | {
       type: "peer-joined";
@@ -46,6 +54,10 @@ export type ServerSignalMessage =
   | {
       type: "peer-updated";
       peer: WirePeer;
+    }
+  | {
+      type: "stealth-peer-joined";
+      peerId: string;
     }
   | {
       type: "peer-left";

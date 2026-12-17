@@ -1,6 +1,6 @@
 {
   "name": "ghostdrop",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Peer-to-peer encrypted file transfer across devices on your Wi-Fi.",
   "author": "rimmuu",

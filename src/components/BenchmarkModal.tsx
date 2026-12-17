@@ -11,6 +11,7 @@ import {
   Gauge,
   HardDrive,
   Play,
+  RefreshCw,
   Square,
   X,
 } from "lucide-react";
@@ -20,20 +21,60 @@ import {
   type LocalBenchmarkCaseResult,
 } from "@/lib/benchmark";
 import { formatBytes, formatSpeed } from "@/lib/format";
-import type { PeerDevice, TransportProfile } from "@/lib/types";
+import type {
+  BridgeKind,
+  NetworkDiscoveryDiagnostics,
+  PeerDevice,
+  ProbeDiagnosis,
+  TransportProfile,
+} from "@/lib/types";
 
 interface BenchmarkModalProps {
   state: BenchmarkRunState;
   peers: PeerDevice[];
+  allPeers: PeerDevice[];
   localDeviceLabel: string;
   transportProfile: TransportProfile;
   strictLanOnly: boolean;
+  networkDiagnostics: NetworkDiscoveryDiagnostics;
   isIOS: boolean;
   isSafari: boolean;
+  onRetryDiscovery: () => void;
   onRunLocalOnly: () => void;
   onRunPeerBenchmark: (peer: PeerDevice) => void;
   onCancel: () => void;
   onClose: () => void;
+}
+
+function formatBridgeLabel(kind: BridgeKind): string {
+  switch (kind) {
+    case "v6-56":
+      return "IPv6 /56 hotspot";
+    case "v4-dualstack":
+      return "IPv4 dual-stack";
+    case "v6-dualstack":
+      return "IPv6 /64 dual-stack";
+    default:
+      return "Primary";
+  }
+}
+
+function formatProbeDiagnosis(diagnosis?: ProbeDiagnosis): string {
+  switch (diagnosis) {
+    case "verified-local":
+      return "Verified local";
+    case "nat-direct":
+      return "NAT direct (mDNS blocked)";
+    case "no-local-candidates":
+      return "No local candidates (check Local Network permission)";
+    case "isolated":
+      return "Blocked (hotspot isolation or firewall)";
+    case "timeout":
+      return "Local probe timed out";
+    case "verifying":
+    default:
+      return "Checking local path";
+  }
 }
 
 function LocalResultsList({
@@ -85,11 +126,14 @@ function LocalResultsList({
 export function BenchmarkModal({
   state,
   peers,
+  allPeers,
   localDeviceLabel,
   transportProfile,
   strictLanOnly,
+  networkDiagnostics,
   isIOS,
   isSafari,
+  onRetryDiscovery,
   onRunLocalOnly,
   onRunPeerBenchmark,
   onCancel,
@@ -222,9 +266,96 @@ export function BenchmarkModal({
                 <div className="py-2.5">
                   <dt className="font-medium text-[#F5F7FA]">Local discovery &amp; verification</dt>
                   <dd className="mt-0.5 text-[#8E97A4]">
-                    Opaque HMAC network grouping paired with an active host-only mDNS WebRTC
-                    probe (iceServers: []) so shared-IP CGNAT peers are not trusted automatically.
-                    Strict Wi-Fi filter is {strictLanOnly ? "enabled" : "disabled"}.
+                    Opaque HMAC network buckets paired with ASN-scoped stealth dual-stack and IPv6
+                    /56 bridges. Peers are verified via host-only WebRTC probes (iceServers: [])
+                    before trusting local reachability. Strict Wi-Fi filter is{" "}
+                    {strictLanOnly ? "enabled" : "disabled"}.
+                  </dd>
+                </div>
+                <div className="py-2.5">
+                  <dt className="font-medium text-[#F5F7FA]">Hotspot &amp; network readiness</dt>
+                  <dd className="tabular-nums mt-1 space-y-1 text-[#8E97A4]">
+                    <div>
+                      Signaling family:{" "}
+                      <span className="text-[#F5F7FA]">
+                        {networkDiagnostics.clientIpFamily === "v6"
+                          ? "IPv6"
+                          : networkDiagnostics.clientIpFamily === "v4"
+                            ? "IPv4"
+                            : "Local dev"}
+                      </span>
+                      {" · "}Bridges:{" "}
+                      <span className="text-[#F5F7FA]">
+                        {networkDiagnostics.activeBridges.length > 0
+                          ? networkDiagnostics.activeBridges.map(formatBridgeLabel).join(", ")
+                          : "Primary only"}
+                      </span>
+                    </div>
+                    <div>
+                      Local ICE:{" "}
+                      <span
+                        className={
+                          networkDiagnostics.stunProbeComplete &&
+                          networkDiagnostics.localHostCount === 0
+                            ? "text-[#FF9F0A]"
+                            : "text-[#F5F7FA]"
+                        }
+                      >
+                        {networkDiagnostics.stunProbeComplete
+                          ? networkDiagnostics.localHostCount === 0
+                            ? "0 host candidates (check browser Local Network permission)"
+                            : `${networkDiagnostics.localHostCount} host (${networkDiagnostics.localMdnsCount} mDNS, ${networkDiagnostics.localPrivateIpCount} private IP)`
+                          : "Checking"}
+                      </span>
+                    </div>
+                    <div>
+                      STUN reachability:{" "}
+                      <span className="text-[#F5F7FA]">
+                        {networkDiagnostics.stunProbeComplete
+                          ? networkDiagnostics.hasStunIpv4 && networkDiagnostics.hasGlobalIpv6
+                            ? "IPv4 + IPv6"
+                            : networkDiagnostics.hasStunIpv4
+                              ? "IPv4"
+                              : networkDiagnostics.hasGlobalIpv6
+                                ? "IPv6"
+                                : "None (offline or UDP blocked)"
+                          : "Checking"}
+                      </span>
+                    </div>
+                    {allPeers.length > 0 && (
+                      <div className="pt-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[#F5F7FA]">Discovered peer probes</span>
+                          <button
+                            type="button"
+                            onClick={onRetryDiscovery}
+                            className="inline-flex min-h-[28px] cursor-pointer items-center gap-1 text-[11.5px] font-medium text-[#2E95FF] hover:text-[#66B2FF]"
+                          >
+                            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                            <span>Re-verify</span>
+                          </button>
+                        </div>
+                        <ul className="mt-1 space-y-0.5">
+                          {allPeers.map((p) => (
+                            <li key={p.id} className="flex items-center justify-between gap-2">
+                              <span className="truncate text-[#C7D0DC]">{p.name}</span>
+                              <span
+                                className={`shrink-0 ${
+                                  p.lanStatus === "verified"
+                                    ? "text-[#30D158]"
+                                    : p.probeDiagnosis === "nat-direct"
+                                      ? "text-[#FF9F0A]"
+                                      : "text-[#8E97A4]"
+                                }`}
+                              >
+                                {formatProbeDiagnosis(p.probeDiagnosis)}
+                                {p.lanRttMs !== undefined ? ` (${p.lanRttMs} ms)` : ""}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </dd>
                 </div>
                 <div className="py-2.5">

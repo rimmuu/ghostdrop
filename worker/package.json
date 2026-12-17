@@ -1,6 +1,6 @@
 {
   "name": "ghostdrop-signaling",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Cloudflare Workers + SQLite Durable Objects WebSocket signaling server for GhostDrop",
   "scripts": {

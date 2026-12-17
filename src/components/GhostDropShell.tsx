@@ -18,8 +18,11 @@ export function GhostDropShell() {
     profile,
     signalingState,
     peers,
+    allPeers,
     verifiedCount,
     hiddenUnverifiedCount,
+    hiddenNatReachableCount,
+    networkDiagnostics,
     strictLanOnly,
     transportProfile,
     incomingOffer,
@@ -30,6 +33,7 @@ export function GhostDropShell() {
     renameDevice,
     toggleStrictLan,
     setTransportProfile,
+    retryDiscovery,
     sendFiles,
     acceptOffer,
     declineOffer,
@@ -128,6 +132,7 @@ export function GhostDropShell() {
         signalingState={signalingState}
         activeTransfer={activeTransfer}
         hiddenUnverifiedCount={hiddenUnverifiedCount}
+        hiddenNatReachableCount={hiddenNatReachableCount}
         onSelectPeer={handleSelectPeer}
         onDropFilesOnPeer={(peer, files) => void sendFiles(peer, files)}
         onOpenSecurity={() => setSecurityOpen(true)}
@@ -165,6 +170,9 @@ export function GhostDropShell() {
           transportProfile={transportProfile}
           onSelectTransportProfile={setTransportProfile}
           isSecureContext={profile.isSecureContext}
+          hiddenUnverifiedCount={hiddenUnverifiedCount}
+          hiddenNatReachableCount={hiddenNatReachableCount}
+          onRetryDiscovery={retryDiscovery}
           onOpenBenchmark={() => {
             setSecurityOpen(false);
             setBenchmarkOpen(true);
@@ -188,11 +196,14 @@ export function GhostDropShell() {
         <BenchmarkModal
           state={benchmarkState}
           peers={peers}
+          allPeers={allPeers}
           localDeviceLabel={`${profile.name} (${profile.os} ${profile.browser})`}
           transportProfile={transportProfile}
           strictLanOnly={strictLanOnly}
+          networkDiagnostics={networkDiagnostics}
           isIOS={profile.isIOS}
           isSafari={profile.isSafari}
+          onRetryDiscovery={retryDiscovery}
           onRunLocalOnly={() => void runLocalBenchmark()}
           onRunPeerBenchmark={(peer) => void runPeerBenchmark(peer)}
           onCancel={cancelBenchmark}

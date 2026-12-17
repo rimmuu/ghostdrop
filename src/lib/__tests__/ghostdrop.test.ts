@@ -25,6 +25,16 @@ import {
   formatSpeed,
 } from "../format";
 import { getSafeMemoryLimitBytes } from "../storage";
+import {
+  buildBridgeSignalingUrl,
+  extractGlobalIpv6Prefix64,
+  isPrivateOrLocalAddress,
+  isPublicUnicastIpv4,
+  parseIceCandidateLine,
+} from "../signaling";
+import { classifyIcePairLocality } from "../webrtc";
+import { deduplicateDiscoveredPeers } from "../useGhostDrop";
+import type { PeerDevice } from "../types";
 
 describe("StreamingSha256", () => {
   it("matches Node crypto SHA-256 across empty, short, and multi-chunk payloads", () => {
@@ -283,5 +293,132 @@ describe("Diagnostic benchmark suite", () => {
     expect(report).toContain("GhostDrop Diagnostic Benchmark Report");
     expect(report).toContain("Direct LAN (host ↔ host)");
     expect(report).toContain("SHA-256 (Web Worker StreamingSha256)");
+  });
+});
+
+describe("v1.4 Universal Hotspot discovery, symmetric ICE locality & deduplication", () => {
+  it("classifies symmetric host-only hotspot ICE pairs (host<->prflx, prflx<->host, prflx<->prflx) as verified local", () => {
+    expect(
+      classifyIcePairLocality({ localType: "host", remoteType: "host", hostOnlyProbe: true })
+        .isHostLan
+    ).toBe(true);
+    expect(
+      classifyIcePairLocality({ localType: "host", remoteType: "prflx", hostOnlyProbe: true })
+        .isHostLan
+    ).toBe(true);
+    expect(
+      classifyIcePairLocality({ localType: "prflx", remoteType: "host", hostOnlyProbe: true })
+        .isHostLan
+    ).toBe(true);
+    expect(
+      classifyIcePairLocality({ localType: "prflx", remoteType: "prflx", hostOnlyProbe: true })
+        .isHostLan
+    ).toBe(true);
+    expect(
+      classifyIcePairLocality({ localType: "relay", remoteType: "host", hostOnlyProbe: true })
+        .isHostLan
+    ).toBe(false);
+  });
+
+  it("never promotes STUN-only public NAT pairs to verified local LAN, while allowing proven private-subnet pairs", () => {
+    // Public srflx <-> srflx on STUN probe must remain NAT direct (unverified under Strict Wi-Fi)
+    const publicNat = classifyIcePairLocality({
+      localType: "srflx",
+      remoteType: "srflx",
+      localAddress: "203.0.113.10",
+      remoteAddress: "203.0.113.10",
+      hostOnlyProbe: false,
+    });
+    expect(publicNat.isHostLan).toBe(false);
+    expect(publicNat.isDirectNat).toBe(true);
+
+    // Public remote prflx during STUN probe must NOT falsely verify as LAN
+    const publicPrflx = classifyIcePairLocality({
+      localType: "host",
+      remoteType: "prflx",
+      localAddress: "172.20.10.2",
+      remoteAddress: "198.51.100.7",
+      hostOnlyProbe: false,
+    });
+    expect(publicPrflx.isHostLan).toBe(false);
+    expect(publicPrflx.isDirectNat).toBe(true);
+
+    // Private hotspot subnet (iOS 172.20.10.x / Windows 192.168.137.x) prflx <-> host IS proven local
+    const privateHotspot = classifyIcePairLocality({
+      localType: "prflx",
+      remoteType: "host",
+      localAddress: "172.20.10.1",
+      remoteAddress: "172.20.10.2",
+      hostOnlyProbe: false,
+    });
+    expect(privateHotspot.isHostLan).toBe(true);
+    expect(privateHotspot.isDirectNat).toBe(false);
+  });
+
+  it("parses ICE candidate lines, builds stealth bridge URLs, and classifies private vs public addresses", () => {
+    const mdns = parseIceCandidateLine(
+      "candidate:1 1 udp 2122260223 a1b2c3d4-0000-4000-8000-abcdef123456.local 51234 typ host"
+    );
+    expect(mdns).toEqual({
+      address: "a1b2c3d4-0000-4000-8000-abcdef123456.local",
+      type: "host",
+    });
+    expect(isPrivateOrLocalAddress(mdns!.address)).toBe(true);
+    expect(isPrivateOrLocalAddress("172.20.10.2")).toBe(true);
+    expect(isPrivateOrLocalAddress("192.168.137.1")).toBe(true);
+    expect(isPrivateOrLocalAddress("203.0.113.42")).toBe(false);
+
+    expect(isPublicUnicastIpv4("203.0.113.42")).toBe(true);
+    expect(isPublicUnicastIpv4("172.20.10.1")).toBe(false);
+    expect(extractGlobalIpv6Prefix64("2404:c0:3450:2::99")).toBe("2404:00c0:3450:0002");
+    expect(extractGlobalIpv6Prefix64("fe80::1")).toBeNull();
+
+    expect(buildBridgeSignalingUrl("wss://signal.example/ws", "v6-56")).toBe(
+      "wss://signal.example/ws?bridge=v6-56"
+    );
+    expect(
+      buildBridgeSignalingUrl("wss://signal.example/ws", "v4-dualstack", { ip: "203.0.113.42" })
+    ).toBe("wss://signal.example/ws?bridge=v4&ip=203.0.113.42");
+    expect(
+      buildBridgeSignalingUrl("wss://signal.example/ws", "v6-dualstack", {
+        prefix: "2404:00c0:3450:0001",
+      })
+    ).toBe("wss://signal.example/ws?bridge=v6&prefix=2404%3A00c0%3A3450%3A0001");
+  });
+
+  it("deduplicates peers discovered across primary and stealth bridges and ignores self-loops", () => {
+    const basePeer: PeerDevice = {
+      id: "primary-1",
+      instanceId: "peer-instance-aaa",
+      name: "iPhone 16",
+      os: "iOS",
+      browser: "Safari",
+      formFactor: "phone",
+      lanStatus: "unverified",
+      discoveredVia: "primary",
+    };
+    const verifiedBridgePeer: PeerDevice = {
+      ...basePeer,
+      id: "bridge-1",
+      lanStatus: "verified",
+      discoveredVia: "v6-56",
+    };
+    const selfEcho: PeerDevice = {
+      ...basePeer,
+      id: "bridge-self",
+      instanceId: "local-instance-self",
+      name: "MacBook Pro",
+      lanStatus: "verified",
+      discoveredVia: "v6-56",
+    };
+
+    const merged = deduplicateDiscoveredPeers(
+      [basePeer],
+      [verifiedBridgePeer, selfEcho],
+      "local-instance-self"
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0].id).toBe("bridge-1");
+    expect(merged[0].lanStatus).toBe("verified");
   });
 });

@@ -1,5 +1,5 @@
 import { DiscoveryRoom } from "./room";
-import { normalizeNetworkBucket } from "./protocol";
+import { resolveBridgeBucket } from "./protocol";
 
 export { DiscoveryRoom };
 
@@ -70,6 +70,7 @@ const workerHandler: ExportedHandler<Env> = {
       return Response.json(
         {
           service: "ghostdrop-signaling",
+          version: "1.4.0",
           status: "ok",
           storage: "none",
           relay: "none",
@@ -101,15 +102,35 @@ const workerHandler: ExportedHandler<Env> = {
       request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
       null;
 
-    const { bucketInput, roomScope } = normalizeNetworkBucket(clientIp);
+    const resolved = resolveBridgeBucket(
+      clientIp,
+      url.searchParams.get("bridge"),
+      url.searchParams.get("ip"),
+      url.searchParams.get("prefix")
+    );
+
+    if (!resolved.ok) {
+      return new Response(resolved.reason, { status: resolved.status });
+    }
+
     const secret = env.ROOM_HMAC_SECRET || FALLBACK_DEV_SECRET;
-    const roomHash = await hmacRoomId(secret, bucketInput);
+    const roomHash = await hmacRoomId(secret, resolved.bucketInput);
 
     const id = env.DISCOVERY_ROOM.idFromName(roomHash);
     const stub = env.DISCOVERY_ROOM.get(id);
 
+    const cfInfo = (request as Request & { cf?: { asn?: number } }).cf;
+    const asnStr =
+      cfInfo && typeof cfInfo.asn === "number" && Number.isFinite(cfInfo.asn)
+        ? String(cfInfo.asn)
+        : "";
+
     const forwardedHeaders = new Headers(request.headers);
-    forwardedHeaders.set("X-GhostDrop-Room-Scope", roomScope);
+    forwardedHeaders.set("X-GhostDrop-Room-Scope", resolved.roomScope);
+    forwardedHeaders.set("X-GhostDrop-Client-Trust", resolved.trust);
+    forwardedHeaders.set("X-GhostDrop-Bridge-Kind", resolved.bridgeKind);
+    forwardedHeaders.set("X-GhostDrop-Client-Ip-Family", resolved.ipFamily);
+    forwardedHeaders.set("X-GhostDrop-Client-Asn", asnStr);
 
     return stub.fetch(
       new Request(request.url, {

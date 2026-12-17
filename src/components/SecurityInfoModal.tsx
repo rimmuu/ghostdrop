@@ -9,6 +9,7 @@ import {
   SlidersHorizontal,
   Gauge,
   ChevronRight,
+  RefreshCw,
 } from "lucide-react";
 import type { TransportProfile } from "@/lib/types";
 
@@ -18,6 +19,9 @@ interface SecurityInfoModalProps {
   transportProfile: TransportProfile;
   onSelectTransportProfile: (next: TransportProfile) => void;
   isSecureContext: boolean;
+  hiddenUnverifiedCount: number;
+  hiddenNatReachableCount: number;
+  onRetryDiscovery: () => void;
   onOpenBenchmark: () => void;
   onClose: () => void;
 }
@@ -28,6 +32,9 @@ export function SecurityInfoModal({
   transportProfile,
   onSelectTransportProfile,
   isSecureContext,
+  hiddenUnverifiedCount,
+  hiddenNatReachableCount,
+  onRetryDiscovery,
   onOpenBenchmark,
   onClose,
 }: SecurityInfoModalProps) {
@@ -167,35 +174,55 @@ export function SecurityInfoModal({
             )}
 
             {/* Strict Wi-Fi Filter */}
-            <div className="flex items-center justify-between gap-4 py-3.5">
-              <div className="flex items-start gap-3">
-                <Wifi
-                  className="mt-0.5 h-4 w-4 shrink-0 text-[#2E95FF]"
-                  aria-hidden="true"
-                />
-                <div>
-                  <p className="font-medium text-[#F5F7FA]">Strict Wi-Fi filter</p>
-                  <p className="mt-0.5 text-[12.5px]">
-                    Hide devices that cannot verify a direct local Wi-Fi connection.
-                  </p>
+            <div className="py-3.5">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <Wifi
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[#2E95FF]"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p className="font-medium text-[#F5F7FA]">Strict Wi-Fi filter</p>
+                    <p className="mt-0.5 text-[12.5px]">
+                      Hide devices that cannot verify a direct local Wi-Fi connection.
+                    </p>
+                  </div>
                 </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={strictLanOnly}
-                aria-label="Toggle strict Wi-Fi filter"
-                onClick={() => onToggleStrictLan(!strictLanOnly)}
-                className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-150 ${
-                  strictLanOnly ? "bg-[#0066E6]" : "bg-[#2C3442]"
-                }`}
-              >
-                <span
-                  className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform duration-150 ${
-                    strictLanOnly ? "translate-x-6" : "translate-x-1"
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={strictLanOnly}
+                  aria-label="Toggle strict Wi-Fi filter"
+                  onClick={() => onToggleStrictLan(!strictLanOnly)}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-150 ${
+                    strictLanOnly ? "bg-[#0066E6]" : "bg-[#2C3442]"
                   }`}
-                />
-              </button>
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform duration-150 ${
+                      strictLanOnly ? "translate-x-6" : "translate-x-1"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {strictLanOnly && hiddenUnverifiedCount > 0 && (
+                <div className="mt-2.5 pl-7 text-[12px] text-[#C7D0DC]">
+                  <p>
+                    {hiddenNatReachableCount > 0
+                      ? "Your hotspot or router blocked local mDNS, though a direct peer path was found. Turn this off only on a trusted hotspot and confirm the Safety Code."
+                      : `${hiddenUnverifiedCount} nearby ${hiddenUnverifiedCount === 1 ? "device" : "devices"} could not complete local verification. Check local network permissions or retry.`}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onRetryDiscovery}
+                    className="mt-1.5 inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 font-medium text-[#2E95FF] transition-colors hover:text-[#66B2FF]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Retry local verification</span>
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Advanced Diagnostics */}
